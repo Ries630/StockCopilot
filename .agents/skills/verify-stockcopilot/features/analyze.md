@@ -24,7 +24,7 @@ Preconditions:
 - `$WT/data/` が無い
 
 - **分析する。** `cd "$WT" && { echo '$ uv run analyze.py 7203 AAPL'; uv run analyze.py 7203 AAPL; echo "exit=$?"; } > "$E/analyze.transcript.txt" 2>&1`。
-  `########## 7203 トヨタ自動車 ##########` と `########## AAPL …` の見出しが出て、`exit=0`。
+  `########## 7203 トヨタ自動車 ##########` と `########## AAPL` で始まる見出しが出て、`exit=0`。
 - **JSON を受け取る。** `cd "$WT" && uv run analyze.py --json 7203 AAPL > "$E/analyze.json" 2> "$E/analyze-json.stderr.txt"`。
   `analyze.json` が JSON として読め、`holdings` が `null` (引数モードなので保有を読んでいない)、銘柄 2 件を持つ。
 - **決算日の記録を確かめる。** `ls "$WT/data/earnings_seen.json" && cp "$WT/data/earnings_seen.json" "$E/"`。
@@ -35,5 +35,6 @@ Preconditions:
 
 - 引数なしで動かすと保有モードになり、`~/AgentProjects/Investment/output` と `journal/journal.md` の実保有を読む。検証では使わない
 - 結果は実行日と市場の状態で変わる。指標の値ではなく、見出し・確定足の日付・決算注記の有無・終了コードを判定に使う
+- 米国株の名前は yfinance の英語名を引く。引けないと見出しは `########## AAPL  ##########` (名前が空) になり、`--json` の `name` は `null`。名前の欠落は日本株 (`NAMES_JP` が正) でだけ不具合として扱う
 - 決算日を取れなかった個別株は「不明」の行が出る (ADR-0016)。ETF で行が出ないのは正常
 - `data/earnings_seen.json` は worktree の中に書かれる。利用者の `data/` にできていたら、worktree の外で動かしている

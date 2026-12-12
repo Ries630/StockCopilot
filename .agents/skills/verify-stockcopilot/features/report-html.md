@@ -28,7 +28,7 @@ Preconditions:
 - **レポートを作る。** `cd "$WT" && { echo "\$ uv run report.py $E/2026-08-20_evening.json"; uv run report.py "$E/2026-08-20_evening.json"; echo "exit=$?"; } 2>&1 | tee "$E/report.transcript.txt"`。
   `[report] …/2026-08-20_evening.html` と `[report] …/latest.json (次回のシリーズ分析の起点)` が出て、`exit=0`。
 - **副作用を確かめる。** `cmp "$E/2026-08-20_evening.json" "$E/latest.json" && echo latest-same`。`latest-same` が出る。
-- **自己完結を確かめる。** `grep -cE 'src="http|href="http' "$E/2026-08-20_evening.html"` が `0`。
+- **自己完結を確かめる。** `grep -cE 'src="http|href="http' "$E/2026-08-20_evening.html"` が `0` を出す (一致 0 件なので grep の終了コードは 1 で正常)。
 - **画面を撮る。** `node "$S/scripts/screenshot.mjs" "$E/2026-08-20_evening.html" "$E"`。
   `report-dom.json` が `"hero": "資金が動く判断 2 件"`、`"popover": "g-… open=true"`、`"errors": []` を持ち、`report-full.png` と `report-popover.png` ができる。
 - **契約違反で止まる。** `sed 's/"verdict": "積増し"/"verdict": "様子見"/' "$E/2026-08-20_evening.json" > "$E/broken/2026-08-21_evening.json"` (先に `mkdir -p "$E/broken"`) を入力に `uv run report.py` を実行する。終了コードが 0 以外で、`$E/broken/` に `.html` と `latest.json` が無い。

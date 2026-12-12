@@ -28,7 +28,7 @@ Preconditions:
   `母集団 <N> 銘柄 (market=jp) / 取得失敗 <M> 件` と `JP <日付> (initial)` が出て、`exit=0`。
 - **JSON を受け取る。** `cd "$WT" && uv run screen.py --market jp --json > "$E/screen-jp.json" 2> "$E/screen-jp.stderr.txt"`。
   JSON として読め、`bar_status.jp.status` が `initial`、`screen.jp.evaluated` が 1 以上。
-- **前回比較を確かめる。** `mkdir -p "$WT/reports" && printf '{"bars": {"jp": "%s", "us": "%s"}}\n' <JSON の bars.jp> <JSON の bars.us> > "$WT/reports/latest.json"` を置いて同じコマンドを再実行し、
+- **前回比較を確かめる。** 直前の `screen-jp.json` の `bars.jp` と `bars.us` の日付を手で差し込み、`mkdir -p "$WT/reports" && printf '{"bars": {"jp": "%s", "us": "%s"}}\n' <bars.jp> <bars.us> > "$WT/reports/latest.json"` を置いて同じコマンドを再実行し、
   `bar_status.jp.status` が `unchanged` になることを `$E/screen-jp-rerun.json` に残す。
 
 ## Gotchas
