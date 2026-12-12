@@ -523,6 +523,22 @@ def test_long_term_holding_gets_note_with_summed_shares(
     assert "長期保有枠" not in section_1111
 
 
+def test_long_term_note_matches_suffixed_holding_ticker(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """保有の行が ``.T`` 付きや小文字でも、長期保有枠の銘柄として株数を合算する。"""
+    _long_term_setup(monkeypatch, ["--json"])
+    rows = _long_term_rows()
+    rows[0]["ticker"] = "9999.T"
+    monkeypatch.setattr(analyze, "effective_holdings", lambda: _effective(rows))
+
+    analyze.main()
+
+    symbols = json.loads(capsys.readouterr().out)["symbols"]
+    assert symbols[0]["long_term"]["quantity"] == 60
+    assert symbols[1]["long_term"]["quantity"] == 60
+
+
 def test_long_term_note_in_json(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
