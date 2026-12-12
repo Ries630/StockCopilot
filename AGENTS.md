@@ -161,6 +161,9 @@ Slack 通知には `.env` が要る (`cp .env.example .env`)。未設定でも�
   テクニカル分析で `買い / 見送り / 決算後に再判定 / 保留` を判断する (analyze.py + journal)。
   実体は `.agents/skills/stock-screen/SKILL.md`
   → [ADR-0017](docs/adr/0017-screen-report-writes-verdict.md)
+- `verify-stockcopilot` — 変更を使い捨ての git worktree で実際に動かし、証拠つきで確かめる。
+  **テストだけでなく実物で動作を示すときに使う。** 機能ごとの手順の正は
+  `.agents/skills/verify-stockcopilot/features/README.md`
 
 ## Codexレビュー指摘への応答
 

@@ -1,0 +1,89 @@
+{
+  "schema": 2,
+  "date": "2026-08-21",
+  "generated_at": "2026-08-21T17:30:00+09:00",
+  "bars": {
+    "jp": "2026-08-21",
+    "us": "2026-08-19"
+  },
+  "bar_status": {
+    "jp": {
+      "status": "updated",
+      "previous": "2026-08-20"
+    },
+    "us": {
+      "status": "unchanged",
+      "previous": "2026-08-19"
+    }
+  },
+  "holdings_as_of": [
+    {
+      "as_of": "2026-07-22",
+      "label": "株式",
+      "count": 12
+    }
+  ],
+  "effective_holdings": {
+    "executions": 0,
+    "lines": [
+      "執行記録なし (as_of 時点のまま)"
+    ]
+  },
+  "holdings": [
+    {
+      "ticker": "9999",
+      "name": "テスト銘柄",
+      "shares": 100,
+      "currency": "JPY",
+      "analysis_status": "current",
+      "price": 1234.0,
+      "change_pct": 1.2,
+      "verdict": "積増し",
+      "scenario": "前進",
+      "signals": {
+        "weekly": "good",
+        "daily": "good",
+        "overheat": "warn",
+        "volume": "good"
+      },
+      "levels": {
+        "support": 1100,
+        "resistance": 1400,
+        "invalidation": 1050
+      },
+      "closes": [
+        1200,
+        1210,
+        1190,
+        1234
+      ],
+      "prose": {
+        "change": "前回からの変化。",
+        "scenario": "シナリオ進捗。",
+        "reasons": [
+          "根拠 1",
+          "根拠 2"
+        ],
+        "trigger": "日足終値で ¥1,100 を割ったら手仕舞い。"
+      }
+    }
+  ],
+  "candidates": [],
+  "screen": {
+    "jp": {
+      "universe": 12,
+      "evaluated": 12,
+      "failures": 0,
+      "matched": 0,
+      "selected": 0
+    },
+    "us": {
+      "universe": 13,
+      "evaluated": 0,
+      "failures": 0,
+      "matched": 0,
+      "selected": 0
+    }
+  },
+  "summary": "検証用の架空データ。US は確定足が更新されなかった想定。"
+}
