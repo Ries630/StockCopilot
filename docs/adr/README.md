@@ -119,6 +119,7 @@ ADR の作成基準・書式・作成・更新・置換・廃止の手順は `ad
 | [0035](0035-long-term-holding-slot.md) | 長期保有枠を母集団の外に置き、買付期限までの残日数を毎回出す | 承認済み |
 | [0036](0036-long-term-holding-verdicts.md) | 保有中の長期保有枠は判断ラベルを 3 択に絞り、株数下限と権利落ちを注記する | 承認済み |
 | [0037](0037-earnings-alert-ten-days.md) | 決算の警告期間を 7 日から 10 日に広げる | 承認済み |
+| [0038](0038-keep-screen-thresholds-after-prediction-test.md) | 予測力の検証のあとも、スクリーナーの閾値を据え置く | 承認済み |
 
 ### 未決・進行中
 
