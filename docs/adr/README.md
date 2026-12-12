@@ -60,6 +60,7 @@ ADR の作成基準・書式・作成・更新・置換・廃止の手順は `ad
 | [0010](0010-three-layer-universe.md) | 母集団を 3 層にし、ウォッチリストは追跡対象外にする | 承認済み |
 | [0011](0011-event-based-screen-thresholds.md) | 通過条件は状態ではなく事象にし、突破幅に下限を置く | 承認済み |
 | [0012](0012-shared-earnings-module.md) | 決算注記を `lib/earnings.py` に置き、両エントリポイントから共用する | 承認済み |
+| [0013](0013-no-full-backtest.md) | シグナルの事後検証までを作り、フルバックテストは作らない | 承認済み |
 
 ### 保有の定義の統一（2026-08-12）
 
@@ -122,7 +123,6 @@ ADR の作成基準・書式・作成・更新・置換・廃止の手順は `ad
 
 | # | 決定 | ステータス |
 |---|---|---|
-| [0013](0013-no-full-backtest.md) | シグナルの事後検証までを作り、フルバックテストは作らない | 提案（[#17](https://github.com/Ries630/StockCopilot/issues/17)） |
 | [0014](0014-defer-machine-readable-log.md) | 機械可読ログは閾値と母集団が固まるまで作らない | 提案（[#9](https://github.com/Ries630/StockCopilot/issues/9)） |
 
 ## テンプレート
