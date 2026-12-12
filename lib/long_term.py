@@ -144,13 +144,13 @@ def plan(
     Returns:
         設定の順の判定結果。
     """
-    held_upper = None if held is None else {ticker_key(ticker) for ticker in held}
+    held_keys = None if held is None else {ticker_key(ticker) for ticker in held}
     plans = []
     for stock in stocks:
-        if held_upper is None:
+        if held_keys is None:
             status = Status.UNKNOWN
         else:
-            status = Status.HELD if stock.ticker in held_upper else Status.PLANNED
+            status = Status.HELD if stock.ticker in held_keys else Status.PLANNED
         deadline = stock.next_deadline(today)
         days_left = None if deadline is None else (deadline - today).days
         plans.append(Plan(stock, status, deadline, days_left))
@@ -223,11 +223,11 @@ class HeldSlot:
     """実効保有のうち長期保有枠の銘柄。保有分析で銘柄ごとの注記を引くために使う。
 
     Attributes:
-        held: 正規化したティッカー → (設定, 口座をまたいで合算した株数)。
+        by_ticker: 照合キー (``ticker_key``) → (設定, 口座をまたいで合算した株数)。
             ティッカー指定の分析では株数が分からないので空のまま使う。
     """
 
-    held: dict[str, tuple[LongTermStock, float]] = field(default_factory=dict)
+    by_ticker: dict[str, tuple[LongTermStock, float]] = field(default_factory=dict)
 
     @classmethod
     def of(cls, stocks: Iterable[LongTermStock], holdings: Iterable[dict]) -> HeldSlot:
@@ -268,7 +268,7 @@ class HeldSlot:
         Returns:
             HeldNote か None。
         """
-        entry = self.held.get(ticker_key(ticker))
+        entry = self.by_ticker.get(ticker_key(ticker))
         if entry is None:
             return None
         stock, quantity = entry
