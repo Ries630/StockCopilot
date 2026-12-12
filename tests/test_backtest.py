@@ -363,3 +363,26 @@ def test_episodes_count_business_days_of_each_market() -> None:
         ev[f"r{h}"], ev[f"c{h}"], ev[f"b{h}"] = 0.0, 0.0, 0.0
     out = backtest.summarize_events(ev, backtest.business_day_index(panel))
     assert out["episodes"] == 1
+
+
+def test_h4_gap_distribution_ignores_bars_outside_period(tmp_path: Path) -> None:
+    """ギャップの分布は評価期間の足だけで作り、期間より後の足に左右されない。"""
+    df = _bars(200, seed=5, start="2025-01-01")
+    df.iloc[100:, df.columns.get_loc("open")] *= 1.2  # 期間の後だけ寄り付きのギャップが大きい
+    announce = df.index[50].strftime("%Y-%m-%dT00:00:00-05:00")
+    member = backtest.Member("AAA", "AAA", "us", "watch")
+    gap_keys = ("gap_median_earnings", "gap_median_normal", "gap_median_diff_ci")
+
+    def gaps(repo: Path, bars: pd.DataFrame, end: pd.Timestamp) -> dict:
+        _write(repo, "AAA", bars)
+        earnings = repo / "data" / "backtest" / "earnings"
+        earnings.mkdir(parents=True)
+        (earnings / "AAA.json").write_text(json.dumps([announce]))
+        panel = backtest.build_panel(repo, [member])
+        out = backtest.h4(repo, panel, [member], panel["date"] <= end)
+        return {k: out[k] for k in gap_keys}
+
+    end = df.index[99]
+    full = gaps(tmp_path / "full", df, end)
+    period_only = gaps(tmp_path / "period", df.iloc[:100], end)
+    assert full == period_only

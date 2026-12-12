@@ -711,39 +711,61 @@ def warned(event_day: dt.date, announce_days: list[dt.date], days: int) -> bool:
     return any(abs((a - event_day).days) <= days for a in announce_days)
 
 
-def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) -> dict:
-    """決算ギャップの大きさと、警告日数ごとの捕捉率・警告率。"""
-    ee = earnings_events(repo, members)
-    out: dict = {"symbols_with_earnings": int(ee["symbol"].nunique()) if len(ee) else 0}
-    if ee.empty:
-        return out
-    bd = business_day_index(panel)
-    gaps_all = []
-    for sym in panel["symbol"].unique():
-        raw = load_bars(repo, sym)
-        bars = adjusted(raw)
-        f = features(bars)
-        gap = ((bars["open"] / bars["close"].shift(1) - 1) * 100 / f["atr_pct"].shift(1)).abs()
-        react = set(ee.loc[ee["symbol"] == sym, "reaction"])
-        gaps_all.append(pd.DataFrame({"gap": gap, "earn": gap.index.isin(list(react))}))
-    gaps = pd.concat(gaps_all).dropna()
-    earn, normal = gaps.loc[gaps["earn"], "gap"], gaps.loc[~gaps["earn"], "gap"]
-    out["gap_median_earnings"] = float(earn.median())
-    out["gap_median_normal"] = float(normal.median())
-    out["gap_share_over_1atr"] = {
-        "earnings": float((earn > 1).mean()),
-        "normal": float((normal > 1).mean()),
-    }
+def gap_distribution(earn: pd.Series, normal: pd.Series) -> dict:
+    """決算の反応日と平常日のギャップの絶対値を比べる。どちらかが空なら値は None。
+
+    Returns:
+        中央値・1 ATR 超の割合・中央値の差の 95% 信頼区間と、分布が区別できるか
+        (差の信頼区間の下限が 0 を超えるか)。
+    """
+    if earn.empty or normal.empty:
+        return {
+            "gap_median_earnings": None,
+            "gap_median_normal": None,
+            "gap_share_over_1atr": None,
+            "gap_median_diff_ci": None,
+            "gap_distinct_from_normal": False,
+        }
     rng = np.random.default_rng(SEED)
     diffs = [
         np.median(rng.choice(earn.to_numpy(), len(earn)))
         - np.median(rng.choice(normal.to_numpy(), len(normal)))
         for _ in range(1000)
     ]
-    out["gap_median_diff_ci"] = [
-        float(np.percentile(diffs, 2.5)),
-        float(np.percentile(diffs, 97.5)),
-    ]
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return {
+        "gap_median_earnings": float(earn.median()),
+        "gap_median_normal": float(normal.median()),
+        "gap_share_over_1atr": {
+            "earnings": float((earn > 1).mean()),
+            "normal": float((normal > 1).mean()),
+        },
+        "gap_median_diff_ci": [float(lo), float(hi)],
+        "gap_distinct_from_normal": bool(lo > 0),
+    }
+
+
+def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) -> dict:
+    """決算ギャップの大きさと、警告日数ごとの捕捉率・警告率。
+
+    ギャップの分布も捕捉率も、``mask`` の期間に起点日がある足だけで出す。
+    """
+    ee = earnings_events(repo, members)
+    out: dict = {"symbols_with_earnings": int(ee["symbol"].nunique()) if len(ee) else 0}
+    if ee.empty:
+        return out
+    bd = business_day_index(panel)
+    gaps_all = []
+    for sym, period in panel.loc[mask].groupby("symbol")["date"]:
+        bars = adjusted(load_bars(repo, sym))
+        f = features(bars)
+        gap = ((bars["open"] / bars["close"].shift(1) - 1) * 100 / f["atr_pct"].shift(1)).abs()
+        gap = gap[gap.index.isin(period)]
+        react = set(ee.loc[ee["symbol"] == sym, "reaction"])
+        gaps_all.append(pd.DataFrame({"gap": gap, "earn": gap.index.isin(list(react))}))
+    gaps = pd.concat(gaps_all).dropna() if gaps_all else pd.DataFrame({"gap": [], "earn": []})
+    is_earn = gaps["earn"].astype(bool)
+    out.update(gap_distribution(gaps.loc[is_earn, "gap"], gaps.loc[~is_earn, "gap"]))
     ev = panel[mask & passes(panel, CURRENT)]
     announce = {s: [a.date() for a in g["announce"]] for s, g in ee.groupby("symbol")}
     react = {s: list(g["reaction"]) for s, g in ee.groupby("symbol")}
@@ -770,8 +792,6 @@ def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) 
         d for d, v in per_days.items() if v["capture"] is not None and v["capture"] >= MIN_CAPTURE
     ]
     out["recommended_days"] = min(ok) if ok else None
-    distinct = out["gap_median_diff_ci"][0] > 0
-    out["gap_distinct_from_normal"] = bool(distinct)
     return out
 
 
