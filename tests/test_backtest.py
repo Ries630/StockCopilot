@@ -268,9 +268,27 @@ def test_hold_confusion_counts_down_moves_against_index() -> None:
     assert out["calls"]["積増し"]["episodes"] == 0
 
 
-def test_fill_pattern_reads_price_and_side() -> None:
-    m = backtest.FILL.search("- **1234** 例 | **200株を ¥1,000.5 で売却** (部分利確)")
-    assert m and m.group(3) == "1,000.5" and m.group(4) == "売却"
+@pytest.mark.parametrize(
+    ("line", "expected"),
+    [
+        (
+            "- **1234** 例 | **200株を ¥1,000.5 で売却** (部分利確)",
+            {"side": "sell", "shares": 200, "fill": 1000.5},
+        ),
+        (
+            "- 2026-01-05 | **1234** 例 | 買付 30株 @ ¥2,500 | 約定代金 ¥75,000 | **残 30株**",
+            {"side": "buy", "shares": 30, "fill": 2500.0},
+        ),
+        (
+            "- 2026-01-06 | **1234** 例 | 単元未満株買取 7株 @ ¥150 | **残 0株**",
+            {"side": "sell", "shares": 7, "fill": 150.0},
+        ),
+        ("- 2026-01-06 | **1234** 例 | 書式の違う行", None),
+    ],
+)
+def test_parse_fill_reads_both_journal_formats(line: str, expected: dict | None) -> None:
+    """ジャーナルの初期の書式と現在の書式の両方から、向き・株数・単価を読む。"""
+    assert backtest.parse_fill(line) == expected
 
 
 def test_holdout_refuses_second_evaluation(tmp_path: Path) -> None:

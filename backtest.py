@@ -984,11 +984,37 @@ def h3(df: pd.DataFrame, h: int = PRIMARY_H) -> dict:
 
 # --- 実約定 ----------------------------------------------------------------------
 
-FILL = re.compile(r"\*\*(\d+)株を\s*([¥$])([\d,\.]+)\s*で(売却|購入|買付|買い増し)")
+FILL_PATTERNS = (
+    # 初期の書式: **200株を ¥1,000.5 で売却**
+    re.compile(r"\*\*(?P<shares>\d+)株を\s*[¥$](?P<price>[\d,\.]+)\s*で(?P<side>売却|購入|買付)"),
+    # 現在の書式: 買付 30株 @ ¥2,500 / 単元未満株買取 7株 @ ¥150
+    re.compile(
+        r"(?P<side>買付|購入|売却|単元未満株買取)\s*(?P<shares>\d+)株\s*@\s*[¥$](?P<price>[\d,\.]+)"
+    ),
+)
+SELL_WORDS = ("売却", "単元未満株買取")
+
+
+def parse_fill(line: str) -> dict | None:
+    """執行の行から売買の向き・株数・約定単価を読む。読めなければ None。"""
+    for pattern in FILL_PATTERNS:
+        m = pattern.search(line)
+        if m:
+            return {
+                "side": "sell" if m["side"] in SELL_WORDS else "buy",
+                "shares": int(m["shares"]),
+                "fill": float(m["price"].replace(",", "")),
+            }
+    return None
 
 
 def executions(repo: Path, reports: list[dict]) -> list[dict]:
-    """ジャーナルの約定と、同じ日の価格・直前の判断・バックテストの前提を並べる。"""
+    """ジャーナルの約定と、同じ日の価格・直前の判断・バックテストの前提を並べる。
+
+    バックテストは前日夕方の判断を当日の始値で約定させる。実際の約定単価との差
+    (``fill_vs_open``) と、約定から最新の終値までの損益を実約定と前提とで並べる。
+    価格は当時の生の価格 (``as_traded``) で比べる。
+    """
     path = repo / "journal" / "journal.md"
     if not path.exists():
         return []
@@ -997,8 +1023,7 @@ def executions(repo: Path, reports: list[dict]) -> list[dict]:
     parsed, _ = parse_executions(text)
     out = []
     for e in parsed:
-        line = lines[e.line_no - 1]
-        m = FILL.search(line)
+        fill = parse_fill(lines[e.line_no - 1])
         market = detect_market(e.ticker)
         raw = load_bars(repo, normalize_ticker(e.ticker, market))
         if raw.empty:
@@ -1007,9 +1032,7 @@ def executions(repo: Path, reports: list[dict]) -> list[dict]:
         day = pd.Timestamp(e.date)
         pos = traded.index.searchsorted(day)
         row = {"date": e.date.isoformat(), "market": market, "remaining": e.remaining}
-        if m:
-            row["side"] = "sell" if m.group(4) == "売却" else "buy"
-            row["fill"] = float(m.group(3).replace(",", ""))
+        row.update(fill or {})
         if pos < len(traded) and traded.index[pos] == day:
             row["close_same_day"] = float(traded["close"].iloc[pos])
             row["open_same_day"] = float(traded["open"].iloc[pos])
@@ -1021,17 +1044,22 @@ def executions(repo: Path, reports: list[dict]) -> list[dict]:
                         adj["close"].iloc[pos + h] / adj["close"].iloc[pos] - 1
                     )
         prior = [
-            h.get("verdict")
+            item.get("verdict")
             for r in reports
             if dt.date.fromisoformat(r["date"]) < e.date
-            for h in r.get("holdings", [])
-            if h["ticker"] == e.ticker
+            for kind in ("holdings", "candidates")
+            for item in r.get(kind, [])
+            if item["ticker"] == e.ticker
         ]
         row["last_verdict_before"] = prior[-1] if prior else None
         if "fill" in row and "open_same_day" in row:
-            # バックテストの前提 (前日夕方の判断 → 当日始値で約定) との差
+            sign = 1 if row["side"] == "buy" else -1
+            last = float(traded["close"].iloc[-1])
             row["fill_vs_open"] = row["fill"] / row["open_same_day"] - 1
             row["fill_vs_close"] = row["fill"] / row["close_same_day"] - 1
+            # 約定から最新の終値までの損益 (売りは「売らずに持っていた場合」との差を負で表す)
+            row["pnl_actual"] = sign * (last / row["fill"] - 1)
+            row["pnl_backtest"] = sign * (last / row["open_same_day"] - 1)
         out.append(row)
     return out
 
