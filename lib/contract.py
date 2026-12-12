@@ -14,7 +14,9 @@ from collections.abc import Iterable
 from jsonschema import Draft202012Validator, FormatChecker, ValidationError
 
 from lib.market_observation import (
+    ACTIVE_STATUSES,
     HOLDING_ANALYSIS_FIELDS,
+    MARKETS,
     active_markets,
     market_from_currency,
 )
@@ -31,9 +33,6 @@ _VALIDATOR = Draft202012Validator(SCHEMA, format_checker=FormatChecker())
 
 SIGNAL_AXES = ("weekly", "daily", "overheat", "volume")
 """資金移動判断との組み合わせを確認する4軸。"""
-
-BAR_MARKETS = ("jp", "us")
-"""確定足の日付を表示する市場。"""
 
 ROOT_DISPLAY_KEYS = frozenset(
     {"date", "generated_at", "holdings_as_of", "summary"}
@@ -237,7 +236,7 @@ def _validate_bar_status(data: dict) -> None:
         ValueError: 状態と日付の関係が矛盾する場合。
     """
     bars = data["bars"]
-    for market in BAR_MARKETS:
+    for market in MARKETS:
         item = data["bar_status"][market]
         status = item["status"]
         current = bars.get(market)
@@ -272,7 +271,7 @@ def _validate_screen(data: dict) -> None:
     Raises:
         ValueError: 件数の大小関係か市場ゲートが矛盾する場合。
     """
-    for market in BAR_MARKETS:
+    for market in MARKETS:
         item = data["screen"][market]
         where = f"screen.{market}"
         if item["evaluated"] + item["failures"] > item["universe"]:
@@ -285,7 +284,7 @@ def _validate_screen(data: dict) -> None:
         if details is not None and len(details) != item["failures"]:
             raise ValueError(f"{where}: failure_details 件数が failures と一致しない")
         status = data["bar_status"][market]["status"]
-        if status not in {"updated", "initial"} and item["selected"]:
+        if status not in ACTIVE_STATUSES and item["selected"]:
             raise ValueError(f"{where}: {status} 市場から候補を選択している")
 
 

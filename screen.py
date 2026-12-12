@@ -67,6 +67,7 @@ from lib.long_term import Plan, Status
 from lib.long_term import parse as parse_long_term
 from lib.long_term import plan as plan_long_term
 from lib.market_observation import (
+    MARKETS,
     active_markets,
     candidate_observation_labels,
     compare_bars,
@@ -414,7 +415,7 @@ def collect_screen(
         層別件数は ``layer_counts()`` の形。
     """
     tally: dict[tuple[str, Layer], Counter] = {
-        (market, layer): Counter() for market in ("jp", "us") for layer in ("watch", "explore")
+        (market, layer): Counter() for market in MARKETS for layer in ("watch", "explore")
     }
     stats = {
         market: {
@@ -425,7 +426,7 @@ def collect_screen(
             "selected": 0,
             "failure_details": [],
         }
-        for market in ("jp", "us")
+        for market in MARKETS
     }
     candidates: list[dict] = []
     bar_dates: dict[str, str] = {}
@@ -471,7 +472,7 @@ def layer_counts(tally: dict[tuple[str, Layer], Counter]) -> dict[str, dict]:
         ``{market: {"watch": {...}, "explore": {...}}}``。
     """
     result: dict[str, dict] = {}
-    for market in ("jp", "us"):
+    for market in MARKETS:
         watch, explore = tally[market, "watch"], tally[market, "explore"]
         result[market] = {
             "watch": {
@@ -644,7 +645,7 @@ def select_candidates(
     selected = [row for row in candidates if row["market"] in markets]
     selected.sort(key=lambda row: -row["score"])
     selected = selected[:MAX_CANDIDATES]
-    for market in ("jp", "us"):
+    for market in MARKETS:
         stats[market]["selected"] = sum(1 for row in selected if row["market"] == market)
     return selected
 
@@ -714,7 +715,7 @@ def main() -> None:
         f"母集団 {len(universe)} 銘柄 (market={args.market}) / "
         f"取得失敗 {sum(item['failures'] for item in screen_stats.values())} 件"
     )
-    display_markets = ("jp", "us") if args.market == "all" else (args.market,)
+    display_markets = MARKETS if args.market == "all" else (args.market,)
     for market in display_markets:
         item = bar_status[market]
         print(f"  {market.upper()} {bar_dates.get(market, '不明')} ({item['status']})")
