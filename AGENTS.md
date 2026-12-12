@@ -80,6 +80,9 @@ Slack 通知には `.env` が要る (`cp .env.example .env`)。未設定でも�
   分析で行う → [ADR-0006](docs/adr/0006-screener-does-not-decide-buys.md) /
   [ADR-0017](docs/adr/0017-screen-report-writes-verdict.md)。通過条件は状態ではなく事象
   → [ADR-0011](docs/adr/0011-event-based-screen-thresholds.md)
+- `screen_followup.py` — 通過条件の事後検証。過去の各営業日に `screen.judge()` をかけ直し、通過日起点の
+  t+5 / t+20 リターンを全営業日起点と比べる。閾値を決める材料を出すだけで最適化はしない
+  → [ADR-0013](docs/adr/0013-no-full-backtest.md)
 - `analyze.py` — 保有/指定銘柄のテクニカル分析
 - `docs/output-contract.md` — **`screen.py` / `analyze.py` の出力の読み方の正**。
   決算注記・保有の鮮度・警告の意味はここに集約する (スキル側に写経しない)
