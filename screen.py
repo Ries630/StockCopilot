@@ -45,6 +45,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+import pandas as pd
+
 from config.universe import (
     LONG_TERM_STOCKS,
     MAX_CANDIDATES,
@@ -214,6 +216,10 @@ def screen_one(
     return outcome.candidate
 
 
+BARS_FOR_JUDGE = 60
+"""判定に渡す確定足の本数。事後検証 (screen_followup.py) も同じ本数で判定する。"""
+
+
 def evaluate_one(ticker: str, market: str, apply_floor: bool = True) -> ScreenOutcome:
     """1銘柄を取得し、候補か非通過の理由を返す。
 
@@ -225,7 +231,42 @@ def evaluate_one(ticker: str, market: str, apply_floor: bool = True) -> ScreenOu
     Returns:
         確定足日と、候補または非通過の理由を持つ結果。
     """
-    df = fetch_ohlcv(ticker, market=market, interval="1d", limit=60)
+    df = fetch_ohlcv(ticker, market=market, interval="1d", limit=BARS_FOR_JUDGE)
+    return judge(
+        df,
+        ticker,
+        market,
+        apply_floor=apply_floor,
+        min_move_in_atr=MIN_MOVE_IN_ATR,
+        min_break_in_atr=MIN_BREAK_IN_ATR,
+    )
+
+
+def judge(
+    df: pd.DataFrame,
+    ticker: str,
+    market: str,
+    *,
+    apply_floor: bool,
+    min_move_in_atr: float,
+    min_break_in_atr: float,
+) -> ScreenOutcome:
+    """取得済みの確定足と閾値から、候補か非通過の理由を返す。
+
+    取得をしないので、事後検証は過去の任意の日までの足を渡して同じ条件で判定できる。
+    判定に使うのは渡した足だけで、末尾の足を判定日として扱う。
+
+    Args:
+        df: 確定足の OHLCV (古い順)。取得できなかったときは空。
+        ticker: 生ティッカー。
+        market: ``jp`` または ``us``。流動性フロアの通貨を決める。
+        apply_floor: 流動性フロアをかけるか。ウォッチリスト層では False。
+        min_move_in_atr: 直近足の変化率の下限 (日次 ATR 単位)。
+        min_break_in_atr: 20 日レンジ突破幅の下限 (ATR 単位)。
+
+    Returns:
+        確定足日と、候補または非通過の理由を持つ結果。
+    """
     if df.empty:
         return ScreenOutcome(None, None, Rejection.UNAVAILABLE)
     bar_date = df.index[-1].date().isoformat()
@@ -256,10 +297,10 @@ def evaluate_one(ticker: str, market: str, apply_floor: bool = True) -> ScreenOu
     # 理由欄と点数が食い違い、候補間で順位の意味が壊れる
     reasons = []
     passed = []
-    if move_atr >= MIN_MOVE_IN_ATR:
+    if move_atr >= min_move_in_atr:
         reasons.append(f"直近足の動きが日次 ATR の {move_atr:.1f} 倍")
         passed.append(move_atr)
-    if break_atr >= MIN_BREAK_IN_ATR:
+    if break_atr >= min_break_in_atr:
         reasons.append(f"20 日レンジを{break_dir}に突破 (ATR {break_atr:.1f} 倍)")
         passed.append(break_atr)
     if not passed:

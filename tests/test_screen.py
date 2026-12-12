@@ -566,3 +566,97 @@ def test_watch_layer_counts_empty_fetch_as_failure(monkeypatch: pytest.MonkeyPat
     _, _, _, layers = screen.collect_screen([screen.Member("GONE", "jp", "watch")], json_mode=True)
     assert layers["jp"]["watch"]["failures"] == 1
     assert layers["jp"]["watch"]["insufficient"] == 0
+
+
+# --- judge: 取得済みの足と閾値からの判定 (#17) ---
+#
+# 統計を差し替えず、合成 OHLCV を daily_stats ごと通す。
+
+
+def _ohlcv(last_close: float, turnover_volume: float = 1e7, bars: int = 60) -> pd.DataFrame:
+    """終値 100 の横ばいが続き、末尾だけ ``last_close`` で引ける合成日足。
+
+    高値・安値は終値 ±1 なので、ATR はおよそ 2、直前 20 本のレンジは 99〜101 になる。
+    """
+    closes = [100.0] * (bars - 1) + [last_close]
+    return pd.DataFrame(
+        {
+            "open": closes,
+            "high": [c + 1 for c in closes],
+            "low": [c - 1 for c in closes],
+            "close": closes,
+            "volume": [turnover_volume] * bars,
+        },
+        index=pd.date_range("2026-06-01", periods=bars, freq="B"),
+    )
+
+
+_SCENARIOS = {
+    "上抜け": _ohlcv(102.0),
+    "下抜け": _ohlcv(98.0),
+    "事象なし": _ohlcv(100.5),
+    "流動性フロア未満": _ohlcv(102.0, turnover_volume=1.0),
+    "データ不足": _ohlcv(102.0, bars=21),
+    "取得できず": pd.DataFrame(),
+}
+
+
+@pytest.mark.parametrize("apply_floor", [True, False])
+@pytest.mark.parametrize("name", list(_SCENARIOS))
+def test_evaluate_one_equals_judge_with_config_thresholds(
+    monkeypatch: pytest.MonkeyPatch, name: str, apply_floor: bool
+) -> None:
+    """evaluate_one は取得した足を設定値の閾値で judge にかけた結果と一致する。"""
+    df = _SCENARIOS[name]
+    monkeypatch.setattr(screen, "fetch_ohlcv", lambda *_, **__: df)
+    expected = screen.judge(
+        df,
+        "TEST",
+        "us",
+        apply_floor=apply_floor,
+        min_move_in_atr=screen.MIN_MOVE_IN_ATR,
+        min_break_in_atr=screen.MIN_BREAK_IN_ATR,
+    )
+    assert screen.evaluate_one("TEST", "us", apply_floor) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("上抜け", None),
+        ("下抜け", None),
+        ("事象なし", screen.Rejection.NO_EVENT),
+        ("流動性フロア未満", screen.Rejection.BELOW_FLOOR),
+        ("データ不足", screen.Rejection.INSUFFICIENT),
+        ("取得できず", screen.Rejection.UNAVAILABLE),
+    ],
+)
+def test_judge_classifies_synthetic_bars(name: str, expected: screen.Rejection | None) -> None:
+    """合成日足に設定値の閾値をかけると、場面ごとの通過・非通過の理由が返る。"""
+    outcome = screen.judge(
+        _SCENARIOS[name],
+        "TEST",
+        "us",
+        apply_floor=True,
+        min_move_in_atr=screen.MIN_MOVE_IN_ATR,
+        min_break_in_atr=screen.MIN_BREAK_IN_ATR,
+    )
+    assert outcome.rejection is expected
+
+
+def test_judge_uses_thresholds_from_arguments() -> None:
+    """閾値は引数で決まり、同じ足でも閾値を上げれば通過しなくなる。"""
+    df = _SCENARIOS["上抜け"]
+
+    def run(min_move: float, min_break: float) -> screen.ScreenOutcome:
+        return screen.judge(
+            df,
+            "TEST",
+            "us",
+            apply_floor=True,
+            min_move_in_atr=min_move,
+            min_break_in_atr=min_break,
+        )
+
+    assert run(0.5, 0.3).candidate is not None
+    assert run(99.0, 99.0).rejection is screen.Rejection.NO_EVENT
