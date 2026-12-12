@@ -70,7 +70,8 @@ def symbols_to_fetch(repo: Path) -> dict[str, str]:
     Returns:
         シンボル → ``jp`` / ``us``。
     """
-    pairs: set[tuple[str, str]] = {(t, "jp") for t in UNIVERSE_JP} | {(t, "us") for t in UNIVERSE_US}
+    pairs: set[tuple[str, str]] = {(t, "jp") for t in UNIVERSE_JP}
+    pairs |= {(t, "us") for t in UNIVERSE_US}
     watch = repo / "config" / "watchlist.py"
     if watch.exists():
         ns = runpy.run_path(str(watch))
@@ -191,7 +192,9 @@ def load_earnings(repo: Path, symbol: str) -> list[pd.Timestamp]:
 def main(argv: Iterable[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("command", choices=["fetch"])
-    p.add_argument("--repo", type=Path, default=ROOT, help="reports/ と data/ を持つ運用中のリポジトリ")
+    p.add_argument(
+        "--repo", type=Path, default=ROOT, help="reports/ と data/ を持つ運用中のリポジトリ"
+    )
     args = p.parse_args(argv)
     if args.command == "fetch":
         fetch(args.repo.expanduser())
