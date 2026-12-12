@@ -34,7 +34,9 @@ cmd_launch() {
   # 未コミットの変更を含めて検証するため、追跡ファイルの作業ツリーを stash コミットに固める
   snap="$(git -C "$ROOT" stash create)"
   if [ -n "$snap" ]; then commit="$snap"; dirty=yes; else commit="$(git -C "$ROOT" rev-parse HEAD)"; dirty=no; fi
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/stockcopilot-verify.XXXXXX")"
+  # macOS の TMPDIR は /var (→ /private/var の symlink) 配下で末尾に / が付く。
+  # git worktree list は実パスを返すので、doctor の照合が一致するよう実パスにそろえる
+  tmp="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/stockcopilot-verify.XXXXXX")" && pwd -P)"
   wt="$tmp/wt"
   git -C "$ROOT" worktree add --detach --quiet "$wt" "$commit"
   # 追跡前の新規ファイル (ignore 対象を除く) も写す。.env・watchlist・journal は ignore 済みなので写らない
