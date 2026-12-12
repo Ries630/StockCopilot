@@ -20,6 +20,7 @@ StockCopilot側で確認した両プロジェクトの機能差、意図的差�
 cd ~/Repositories/StockCopilot
 uv run screen.py            # スクリーナー
 uv run analyze.py 7203 AAPL # 保有分析 (引数省略で保有全銘柄)
+uv run screen_followup.py --min-move 2.0 # 通過条件の事後検証 (閾値は引数で変える)
 uv run report.py reports/YYYY-MM-DD_evening.json           # HTML レポート
 uv run notify.py reports/YYYY-MM-DD_evening.json --dry-run # Slack 通知 (確認)
 uv run run_tests.py         # テスト (ネットワークアクセスなし)
