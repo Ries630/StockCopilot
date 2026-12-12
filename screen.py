@@ -653,7 +653,7 @@ def select_candidates(
 def main() -> None:
     """ユニバースを機械条件にかけ、更新市場の候補を表示する。"""
     ap = argparse.ArgumentParser(description="株式候補の機械スクリーニング")
-    ap.add_argument("--market", default="all", choices=["jp", "us", "all"])
+    ap.add_argument("--market", default="all", choices=[*MARKETS, "all"])
     ap.add_argument("--include-held", action="store_true", help="保有銘柄も母集団に含める")
     ap.add_argument("--earnings", action="store_true",
                     help="候補の決算日も取得する (候補 1 件につき 1 リクエスト増える)")

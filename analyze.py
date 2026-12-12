@@ -32,6 +32,7 @@ from lib.holdings import JOURNAL_SOURCE, EffectiveHoldings, effective_holdings
 from lib.indicators import compute
 from lib.long_term import HeldNote, HeldSlot
 from lib.long_term import parse as parse_long_term
+from lib.market_observation import MARKETS
 from lib.names import display_name
 
 # 保有データ (Investment の生成物) の as_of がこの日数より古ければ警告する。
@@ -386,7 +387,7 @@ def long_term_note(
 def main() -> None:
     """引数の銘柄 (省略時は保有全銘柄) を順に分析する。"""
     parser = argparse.ArgumentParser(description="保有/指定銘柄のテクニカル分析")
-    parser.add_argument("--market", default="all", choices=["jp", "us", "all"])
+    parser.add_argument("--market", default="all", choices=[*MARKETS, "all"])
     parser.add_argument(
         "--holdings-only",
         action="store_true",
