@@ -321,3 +321,19 @@ def test_ex_rights_note_reads_drop_as_normal() -> None:
         " — この日の下落は制度上の正常な値動きで、トリガー割れ・シナリオ否定と読まない"
     )
     assert note.to_json()["ex_rights_of"] == "2026-09-28"
+
+
+def test_held_slot_sums_quantity_across_accounts_and_suffixes() -> None:
+    """口座別の行を合算し、``.T`` 付きや小文字のティッカーも同じ銘柄として照合する。"""
+    rows = [
+        {"ticker": "9999", "quantity": 40},
+        {"ticker": "9999.T", "quantity": 20},
+        {"ticker": "1111", "quantity": 10},
+    ]
+    held = long_term.HeldSlot.of([_parse_one(ticker="9999")], rows)
+
+    note = held.note("9999.T", TODAY)
+
+    assert note is not None and note.quantity == 60
+    assert held.note("1111", TODAY) is None
+    assert long_term.HeldSlot().note("9999", TODAY) is None
