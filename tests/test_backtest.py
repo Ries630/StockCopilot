@@ -365,6 +365,36 @@ def test_episodes_count_business_days_of_each_market() -> None:
     assert out["episodes"] == 1
 
 
+def _label_rows(verdict: str, n: int, excess: float) -> list[dict]:
+    """銘柄ごとに 1 行の判断ラベル (= 独立エピソード n 件)。"""
+    return [
+        {
+            "ticker": f"{verdict}{i}",
+            "bar_date": "2026-09-01",
+            "verdict": verdict,
+            **{f"r{h}": excess for h in backtest.HORIZONS},
+            **{f"b{h}": 0.0 for h in backtest.HORIZONS},
+        }
+        for i in range(n)
+    ]
+
+
+def test_h2_tests_buy_minus_skip_difference() -> None:
+    """「買い」と「見送り」の t+10 の差と信頼区間を出し、事前登録の基準で結論を出す。"""
+    df = pd.DataFrame(_label_rows("買い", 30, 0.05) + _label_rows("見送り", 30, -0.05))
+    out = backtest.h2(df)
+    diff = out["buy_minus_skip_10"]
+    assert (diff["mean"], diff["lo"], diff["hi"]) == pytest.approx((0.10, 0.10, 0.10))
+    assert out["verdict"] == "予測力あり"
+
+
+def test_h2_withholds_verdict_below_minimum_episodes() -> None:
+    df = pd.DataFrame(_label_rows("買い", 29, 0.05) + _label_rows("見送り", 30, -0.05))
+    out = backtest.h2(df)
+    assert out["buy_minus_skip_10"]["mean"] == pytest.approx(0.10)
+    assert out["verdict"] == "判断保留 (件数不足)"
+
+
 def test_alert_days_are_not_recommended_when_gaps_are_indistinct() -> None:
     """決算ギャップが平常日と区別できなければ、捕捉率が足りても警告日数を推奨しない。"""
     per_days = {3: {"capture": 0.5}, 7: {"capture": 0.9}, 10: {"capture": 0.95}}

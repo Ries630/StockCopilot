@@ -475,19 +475,43 @@ def bootstrap_ci(values, clusters, n_boot: int = N_BOOT, seed: int = SEED) -> tu
     Returns:
         (平均, 下限, 上限, 件数, クラスタ数)。値が無ければ平均以外も None。
     """
-    df = pd.DataFrame({"v": np.asarray(values, float), "c": np.asarray(clusters)}).dropna()
+    df = _clustered(values, clusters)
     if df.empty:
         return (None, None, None, 0, 0)
+    means = _boot_means(df, np.random.default_rng(seed), n_boot)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return (float(df["v"].mean()), float(lo), float(hi), len(df), df["c"].nunique())
+
+
+def bootstrap_diff_ci(a, a_clusters, b, b_clusters, n_boot: int = N_BOOT, seed: int = SEED):
+    """2 群の平均の差 (a - b) の 95% 信頼区間。群ごとにクラスタを単位に復元抽出する。
+
+    Returns:
+        (差, 下限, 上限)。どちらかの群が空なら (None, None, None)。
+    """
+    da, db = _clustered(a, a_clusters), _clustered(b, b_clusters)
+    if da.empty or db.empty:
+        return (None, None, None)
+    rng = np.random.default_rng(seed)
+    diffs = _boot_means(da, rng, n_boot) - _boot_means(db, rng, n_boot)
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return (float(da["v"].mean() - db["v"].mean()), float(lo), float(hi))
+
+
+def _clustered(values, clusters) -> pd.DataFrame:
+    """値とクラスタを 1 表にし、欠けた行を落とす。"""
+    return pd.DataFrame({"v": np.asarray(values, float), "c": np.asarray(clusters)}).dropna()
+
+
+def _boot_means(df: pd.DataFrame, rng: np.random.Generator, n_boot: int) -> np.ndarray:
+    """クラスタを復元抽出して作った標本の平均を ``n_boot`` 個返す。"""
     g = df.groupby("c")["v"].agg(["sum", "count"])
     sums, counts = g["sum"].to_numpy(), g["count"].to_numpy()
-    rng = np.random.default_rng(seed)
     means = []
     for start in range(0, n_boot, 500):
         idx = rng.integers(0, len(g), size=(min(500, n_boot - start), len(g)))
         means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
-    means = np.concatenate(means)
-    lo, hi = np.percentile(means, [2.5, 97.5])
-    return (float(df["v"].mean()), float(lo), float(hi), len(df), len(g))
+    return np.concatenate(means)
 
 
 def episodes(dates: pd.Series, symbols: pd.Series, gap: int = EPISODE_GAP) -> int:
@@ -952,7 +976,11 @@ def streaks(df: pd.DataFrame) -> pd.Series:
 
 
 def h2(df: pd.DataFrame) -> dict:
-    """候補の判断ラベル別の先のリターン。「買い」と「見送り」の差を出す。"""
+    """候補の判断ラベル別の先のリターンと、「買い」と「見送り」の t+10 の差。
+
+    差の信頼区間は、ラベル別の値と同じく銘柄を単位に群ごとに復元抽出する。結論は
+    事前登録の H2 の基準 (両群とも独立エピソード 30 件以上、差の下限が 0 超) で出す。
+    """
     out = {}
     if df.empty:
         return out
@@ -963,12 +991,13 @@ def h2(df: pd.DataFrame) -> dict:
             row[f"vs_index_{h}"] = bootstrap_ci(g[f"r{h}"] - g[f"b{h}"], g["ticker"])[:3]
         out[label] = row
     buy, skip = df[df["verdict"] == "買い"], df[df["verdict"] == "見送り"]
-    n = min(buy["episode"].nunique(), skip["episode"].nunique())
-    out["verdict"] = (
-        "判断保留 (件数不足)"
-        if n < MIN_EPISODES
-        else "差を計算できる件数がある (信頼区間は表を見る)"
+    h = PRIMARY_H
+    diff, lo, hi = bootstrap_diff_ci(
+        buy[f"r{h}"] - buy[f"b{h}"], buy["ticker"], skip[f"r{h}"] - skip[f"b{h}"], skip["ticker"]
     )
+    out[f"buy_minus_skip_{h}"] = {"mean": diff, "lo": lo, "hi": hi}
+    n = min(buy["episode"].nunique(), skip["episode"].nunique())
+    out["verdict"] = verdict_of(lo, hi, n)
     return out
 
 
