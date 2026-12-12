@@ -112,3 +112,24 @@ def test_observation_keeps_ticker_and_bar_date() -> None:
     assert len(rows) - 1 == sum(o.passed for o in observed)
     passed_dates = [o.date for o in observed if o.passed]
     assert all(row.split()[1] == d for row, d in zip(rows[1:], passed_dates, strict=True))
+
+
+def test_main_continues_after_fetch_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """1 銘柄の取得で例外が出ても、残りの銘柄を検証して失敗を出力に残す。"""
+    df = _random_walk()
+
+    def fake_fetch(ticker: str, **_: object) -> pd.DataFrame:
+        if ticker == "BAD":
+            raise ConnectionError("timeout")
+        return df
+
+    monkeypatch.setattr(screen_followup, "UNIVERSE_JP", [])
+    monkeypatch.setattr(screen_followup, "UNIVERSE_US", ["BAD", "GOOD"])
+    monkeypatch.setattr(screen_followup, "fetch_ohlcv", fake_fetch)
+    monkeypatch.setattr("sys.argv", ["screen_followup.py", "--market", "us"])
+    screen_followup.main()
+    out = capsys.readouterr().out
+    assert "現在の探索ユニバース 1 銘柄" in out
+    assert "取得できず: BAD (timeout)" in out
