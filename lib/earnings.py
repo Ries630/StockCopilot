@@ -26,7 +26,8 @@ from lib.datasource import fetch_instrument_type, fetch_next_earnings
 # 決算日がこの日数以内 (前後) なら警告を付ける。
 # 前方 = 確定足ベースのトリガーがギャップで飛ばされうる期間、
 # 後方 = 直近の値動きが決算反応である可能性を疑うべき期間
-EARNINGS_ALERT_DAYS = 7
+EARNINGS_ALERT_DAYS = 10
+"""警告期間の日数。7 日では t+10 営業日内の決算の 68% しか捕捉できなかった (ADR-0037)。"""
 
 # 個別株で決算日を取得できなかったときに出す 1 行。
 # 決算が無いのではなく分からないだけなので、ギャップの可能性は残っている
