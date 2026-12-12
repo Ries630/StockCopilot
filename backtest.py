@@ -58,9 +58,13 @@ BENCHMARKS = {"jp": "1306.T", "us": "SPY"}
 # --- 取得 -------------------------------------------------------------------
 
 
-def cache_dir(repo: Path) -> Path:
+CACHE_NAME = "backtest"
+"""既定のキャッシュ名。指標の検証 (backtest_indicators.py) は長い履歴を別の名前で持つ。"""
+
+
+def cache_dir(repo: Path, name: str = CACHE_NAME) -> Path:
     """キャッシュの置き場。``data/`` は追跡対象外なのでここに置く。"""
-    return repo / "data" / "backtest"
+    return repo / "data" / name
 
 
 def report_paths(repo: Path) -> list[Path]:
@@ -103,23 +107,34 @@ def symbols_to_fetch(repo: Path) -> dict[str, str]:
     return symbols
 
 
-def fetch(repo: Path) -> None:
+def fetch(
+    repo: Path, start: str = HISTORY_START, name: str = CACHE_NAME, weekly: bool = False
+) -> None:
     """日足 (調整前の列と調整後終値・分割・配当) と決算日の実績をキャッシュへ保存する。
 
     yfinance の ``auto_adjust=False`` の ``Close`` は分割だけ遡って調整した値で、
     ``Adj Close`` は配当も調整した値。当時の生の価格は分割の列から戻す (``as_traded()``)。
+
+    Args:
+        repo: 運用中のリポジトリ。
+        start: 取得の開始日。
+        name: キャッシュ名 (``data/<name>/``)。
+        weekly: True なら analyze.py と同じ取り方 (``auto_adjust=True``) の週足も
+            ``weekly/`` に保存する。日足から作り直した週足との突き合わせに使う。
     """
     import yfinance as yf
 
-    out = cache_dir(repo)
+    out = cache_dir(repo, name)
     (out / "bars").mkdir(parents=True, exist_ok=True)
+    if weekly:
+        (out / "weekly").mkdir(parents=True, exist_ok=True)
     (out / "earnings").mkdir(parents=True, exist_ok=True)
     symbols = symbols_to_fetch(repo)
     failures: dict[str, str] = {}
     for sym in sorted(symbols):
         try:
             raw = yf.Ticker(sym).history(
-                start=HISTORY_START, interval="1d", auto_adjust=False, actions=True
+                start=start, interval="1d", auto_adjust=False, actions=True
             )
         except Exception as exc:  # 1 銘柄の失敗で全体を止めない
             failures[sym] = str(exc)[:200]
@@ -143,6 +158,15 @@ def fetch(repo: Path) -> None:
         bars.index.name = "date"
         cols = ["open", "high", "low", "close", "adj_close", "volume", "dividends", "splits"]
         bars[[c for c in cols if c in bars.columns]].to_csv(out / "bars" / f"{sym}.csv")
+        if weekly:
+            try:
+                wk = yf.Ticker(sym).history(start=start, interval="1wk", auto_adjust=True)
+                wk = wk.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
+                wk.index = wk.index.date
+                wk.index.name = "date"
+                wk.to_csv(out / "weekly" / f"{sym}.csv")
+            except Exception as exc:
+                failures[f"{sym} (weekly)"] = str(exc)[:200]
         try:
             ed = yf.Ticker(sym).get_earnings_dates(limit=60)
             stamps = [] if ed is None else [ts.isoformat() for ts in ed.index]
@@ -152,7 +176,7 @@ def fetch(repo: Path) -> None:
         (out / "earnings" / f"{sym}.json").write_text(json.dumps(stamps, indent=1))
     manifest = {
         "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "start": HISTORY_START,
+        "start": start,
         "symbols": symbols,
         "failures": failures,
     }
@@ -165,9 +189,9 @@ def fetch(repo: Path) -> None:
 # --- キャッシュの読み込み -----------------------------------------------------
 
 
-def load_bars(repo: Path, symbol: str) -> pd.DataFrame:
+def load_bars(repo: Path, symbol: str, name: str = CACHE_NAME) -> pd.DataFrame:
     """キャッシュの日足を読み、単位の飛び (``repair_unit_jumps``) を直して返す。無ければ空。"""
-    path = cache_dir(repo) / "bars" / f"{symbol}.csv"
+    path = cache_dir(repo, name) / "bars" / f"{symbol}.csv"
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_csv(path, index_col="date", parse_dates=["date"])
