@@ -20,6 +20,20 @@
 `run` は開発期間より後のデータを見ないので、閾値の推奨はホールドアウトと運用期間を見る前に決まる。
 `holdout` は評価済みの記録 (`out/holdout.json`) があると止まる。`--again` を付けると再評価し、評価した回数を記録に残す。
 
+## analyze の指標の検証 (backtest_indicators.py)
+
+analyze.py の指標の読み方の予測力は、別の [事前登録](indicators-preregistration.md) に固定して
+`backtest_indicators.py` で測る。本番と同じ 600 本の窓で指標を作るため、2000 年からの日足と週足を
+別のキャッシュ `data/backtest-long/` (追跡対象外) に取る。
+
+| コマンド | 結果 |
+|---|---|
+| `uv run backtest_indicators.py fetch --repo <運用中のリポジトリ>` | `data/backtest-long/bars/`・`weekly/` |
+| `uv run backtest_indicators.py parity --repo …` | 本番の `compute()` との差 (`out/parity.json`) |
+| `uv run backtest_indicators.py calibrate --repo …` | 偽の信号での偽陽性率と効果の回復 (`out/calibrate.json`) |
+| `uv run backtest_indicators.py candidates --repo …` | κ と検出できる最小の効果量 (`out/candidates.json`) |
+| `uv run backtest_indicators.py measure --repo …` | 事前登録した条件の開発期間の結果 (`out/measure.json`) |
+
 ## フォワード検証
 
 2026-12-14 以降の夕方ブリーフのレポートを、事前登録と同じ基準で答え合わせする。判断の記録は
