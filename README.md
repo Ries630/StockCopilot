@@ -200,9 +200,10 @@ CI (GitHub Actions) が pull request と main への push で lint・テスト�
 
 | スキル | 役割 |
 | --- | --- |
-| `stock-brief` | 平日夕方の定期ブリーフ。下 2 つを通しで回し、HTML と Slack 通知まで出す |
+| `stock-brief` | 平日夕方の定期ブリーフ。`stock-check` と `stock-screen` を通しで回し、HTML と Slack 通知まで出す |
 | `stock-check` | 保有株のテクニカル分析とシナリオ追跡。ジャーナルに継続記録を残す |
 | `stock-screen` | ウォッチリストと探索ユニバースからの候補抽出と買い判断 |
+| `verify-stockcopilot` | 変更を使い捨ての worktree で実際に動かし、証拠つきで確かめる (エージェント向け) |
 
 スキルなしでも上記のコマンドとして単体で動作する。
 
