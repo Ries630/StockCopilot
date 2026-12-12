@@ -11,10 +11,10 @@ from __future__ import annotations
 
 import datetime as dt
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
-from lib.datasource import detect_market
+from lib.datasource import detect_market, ticker_key
 
 
 class Status(Enum):
@@ -110,7 +110,7 @@ def _parse_one(entry: object) -> LongTermStock:
     ticker = entry.get("ticker")
     if not isinstance(ticker, str) or not ticker.strip():
         raise ValueError("ticker が無い")
-    ticker = ticker.strip().upper().removesuffix(".T")
+    ticker = ticker_key(ticker)
     shares = entry.get("shares")
     # bool は int の部分型なので、True を 1 株と読まないよう先に除く
     if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:
@@ -144,15 +144,13 @@ def plan(
     Returns:
         設定の順の判定結果。
     """
-    held_upper = (
-        None if held is None else {ticker.upper().removesuffix(".T") for ticker in held}
-    )
+    held_keys = None if held is None else {ticker_key(ticker) for ticker in held}
     plans = []
     for stock in stocks:
-        if held_upper is None:
+        if held_keys is None:
             status = Status.UNKNOWN
         else:
-            status = Status.HELD if stock.ticker in held_upper else Status.PLANNED
+            status = Status.HELD if stock.ticker in held_keys else Status.PLANNED
         deadline = stock.next_deadline(today)
         days_left = None if deadline is None else (deadline - today).days
         plans.append(Plan(stock, status, deadline, days_left))
@@ -218,6 +216,63 @@ class HeldNote:
             "ex_rights_of": None if self.ex_rights_of is None else self.ex_rights_of.isoformat(),
             "lines": self.lines(),
         }
+
+
+@dataclass(frozen=True)
+class HeldSlot:
+    """実効保有のうち長期保有枠の銘柄。保有分析で銘柄ごとの注記を引くために使う。
+
+    Attributes:
+        by_ticker: 照合キー (``ticker_key``) → (設定, 口座をまたいで合算した株数)。
+            ティッカー指定の分析では株数が分からないので空のまま使う。
+    """
+
+    by_ticker: dict[str, tuple[LongTermStock, float]] = field(default_factory=dict)
+
+    @classmethod
+    def of(cls, stocks: Iterable[LongTermStock], holdings: Iterable[dict]) -> HeldSlot:
+        """実効保有の行から、長期保有枠の銘柄の合算株数を集める。
+
+        株数は同じティッカーの行 (口座別) を合算する。優待の株数条件は銘柄単位で効くため。
+
+        Args:
+            stocks: 長期保有枠の銘柄 (``parse()`` で読めたもの)。
+            holdings: 実効保有の行。``ticker`` と ``quantity`` を使う。
+
+        Returns:
+            HeldSlot。枠の銘柄を持っていなければ空。
+        """
+        by_key = {stock.ticker: stock for stock in stocks}
+        totals: dict[str, float] = {}
+        for holding in holdings:
+            key = ticker_key(holding["ticker"])
+            if key in by_key:
+                totals[key] = totals.get(key, 0) + (holding["quantity"] or 0)
+        return cls({key: (by_key[key], total) for key, total in totals.items()})
+
+    def note(
+        self,
+        ticker: str,
+        today: dt.date,
+        prev_bar: dt.date | None = None,
+        last_bar: dt.date | None = None,
+    ) -> HeldNote | None:
+        """1 銘柄の注記を作る。長期保有枠として持っていない銘柄なら None。
+
+        Args:
+            ticker: 銘柄のティッカー (``.T`` 付きや小文字でもよい)。
+            today: 判定日 (テストで注入する)。
+            prev_bar: 日足の最新から 1 本前の確定足の日付。指標を計算しなければ None。
+            last_bar: 日足の最新確定足の日付。指標を計算しなければ None。
+
+        Returns:
+            HeldNote か None。
+        """
+        entry = self.by_ticker.get(ticker_key(ticker))
+        if entry is None:
+            return None
+        stock, quantity = entry
+        return held_note(stock, quantity, today, prev_bar=prev_bar, last_bar=last_bar)
 
 
 def _shares(value: float) -> str:

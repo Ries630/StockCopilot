@@ -29,7 +29,12 @@ import urllib.error
 import urllib.request
 
 from lib.contract import validate
-from lib.market_observation import active_markets, candidate_observation_labels
+from lib.market_observation import (
+    BAR_STATUS_LABELS,
+    MARKETS,
+    active_markets,
+    candidate_observation_labels,
+)
 from lib.verdicts import actionable_items, observed_items
 
 # .env の置き場所 (リポジトリルート)。gitignore 済み
@@ -235,18 +240,12 @@ def build_message(data: dict, report_path: str, user_id: str) -> tuple[str, list
     )
     lines.extend(candidate_observation_labels(data["screen"], data["bar_status"]).values())
 
-    status_labels = {
-        "updated": "更新",
-        "unchanged": "前回と同じ",
-        "initial": "初回",
-        "unavailable": "取得不能",
-    }
     states = data["bar_status"]
     lines.append(
         "🕘 "
         + " / ".join(
-            f"{market.upper()} {status_labels[states[market]['status']]}"
-            for market in ("jp", "us")
+            f"{market.upper()} {BAR_STATUS_LABELS[states[market]['status']]}"
+            for market in MARKETS
         )
     )
 

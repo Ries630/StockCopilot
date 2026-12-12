@@ -29,8 +29,13 @@ import html
 import json
 import pathlib
 
-from lib.contract import BAR_MARKETS, validate
-from lib.market_observation import active_markets, candidate_observation_labels
+from lib.contract import validate
+from lib.market_observation import (
+    BAR_STATUS_LABELS,
+    MARKETS,
+    active_markets,
+    candidate_observation_labels,
+)
 from lib.verdicts import NOT_APPLICABLE, actionable_items, observed_items
 
 # 4 軸シグナルの評価 → 配色と表示ラベル。
@@ -45,13 +50,6 @@ SIGNAL_STYLE = {
 
 # 表示項目が欠けたとき、空欄や既定値にせず劣化を明示する
 UNKNOWN = "不明"
-
-BAR_STATUS_LABELS = {
-    "updated": "更新",
-    "unchanged": "前回と同じ",
-    "initial": "初回",
-    "unavailable": "取得不能",
-}
 
 # シグナルの軸名 → 見出し。順序が表示順になる
 SIGNAL_AXES = (
@@ -821,9 +819,9 @@ def render(data: dict) -> str:
     bar_line = " / ".join(
         f"{market.upper()} {bars.get(market) or UNKNOWN} "
         f"({BAR_STATUS_LABELS[bar_status[market]['status']]})"
-        for market in BAR_MARKETS
+        for market in MARKETS
     )
-    if all(bar_status[market]["status"] not in {"updated", "initial"} for market in BAR_MARKETS):
+    if not active_markets(bar_status):
         bar_line += "（ブリーフ全体を独立した市場観測として数えない）"
 
     tone = data.get("market_tone") or {}
@@ -839,7 +837,7 @@ def render(data: dict) -> str:
     # 「保有なし・候補なし」という正常な出力に化けて区別できなくなる
     holdings = require(data, "holdings", "root")
     candidates = require(data, "candidates", "root")
-    failures = sum((screen.get(market) or {}).get("failures", 0) for market in BAR_MARKETS)
+    failures = sum((screen.get(market) or {}).get("failures", 0) for market in MARKETS)
     observation_labels = candidate_observation_labels(screen, bar_status)
     observation_html = (
         '<div class="banner"><div class="k">今回の候補観測</div>'
@@ -877,7 +875,7 @@ def render(data: dict) -> str:
     eff_lines = "".join(f"<p class='num'>{esc(line)}</p>" for line in lines)
     screen_parts = [
         f"{market.upper()} 母集団 {screen[market]['universe']} / 評価 {screen[market]['evaluated']}"
-        for market in BAR_MARKETS
+        for market in MARKETS
     ]
     updated_candidates = observed_items(data, "candidates")
     cand_head = (

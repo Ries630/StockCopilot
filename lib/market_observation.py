@@ -17,6 +17,14 @@ MARKETS = ("jp", "us")
 ACTIVE_STATUSES = frozenset({"updated", "initial"})
 """新しい市場観測として分析する状態。"""
 
+BAR_STATUS_LABELS = {
+    "updated": "更新",
+    "unchanged": "前回と同じ",
+    "initial": "初回",
+    "unavailable": "取得不能",
+}
+"""確定足の更新状態 → 表示用の文言 (HTML レポートと Slack 通知で共用)。"""
+
 HOLDING_STATE_FIELDS = frozenset(
     {"ticker", "name", "shares", "currency", "reference_only"}
 )

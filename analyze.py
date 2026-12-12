@@ -30,8 +30,9 @@ from lib.datasource import detect_market, fetch_ohlcv
 from lib.earnings import earnings_note
 from lib.holdings import JOURNAL_SOURCE, EffectiveHoldings, effective_holdings
 from lib.indicators import compute
-from lib.long_term import HeldNote, LongTermStock, held_note
+from lib.long_term import HeldNote, HeldSlot
 from lib.long_term import parse as parse_long_term
+from lib.market_observation import MARKETS
 from lib.names import display_name
 
 # 保有データ (Investment の生成物) の as_of がこの日数より古ければ警告する。
@@ -49,11 +50,6 @@ STALE_DAYS = 90
 # 左右されなくなる本数で決める。EMA は再帰計算で、先頭の終値の重みは 200 本では 13.7%、
 # 600 本では 0.25% 残る (→ docs/adr/0033-ema200-converged-window.md)。
 HISTORY_BARS = 600
-
-
-
-HeldLongTerm = dict[str, tuple[LongTermStock, float]]
-"""実効保有のうち長期保有枠の銘柄。正規化したティッカー → (設定, 合算株数)。"""
 
 INTERVALS = {"1d": "日足", "1wk": "週足"}
 """分析する時間足と表示名。週足が上位トレンド、日足が執行判断に対応する。"""
@@ -363,35 +359,13 @@ def _bar_date(value: str | None) -> dt.date | None:
     return None if value is None else dt.date.fromisoformat(value)
 
 
-def held_long_term(holdings: list[dict], entries: list[dict]) -> HeldLongTerm:
-    """実効保有のうち長期保有枠の銘柄を、設定と合算株数の組で返す。
-
-    株数は同じティッカーの行 (口座別) を合算する。優待の株数条件は銘柄単位で効くため。
-    設定の書式の警告は screen.py が出すので、ここでは読めた銘柄だけを扱う。
-
-    Args:
-        holdings: 実効保有の行。
-        entries: ``LONG_TERM_STOCKS``。
-
-    Returns:
-        正規化したティッカー → (LongTermStock, 合算株数)。枠の銘柄を持っていなければ空。
-    """
-    stocks = {stock.ticker: stock for stock in parse_long_term(entries)[0]}
-    totals: dict[str, float] = {}
-    for holding in holdings:
-        key = _ticker_key(holding["ticker"])
-        if key in stocks:
-            totals[key] = totals.get(key, 0) + (holding["quantity"] or 0)
-    return {key: (stocks[key], total) for key, total in totals.items()}
-
-
 def long_term_note(
-    held: HeldLongTerm, target: Target, result: SymbolAnalysis | None, today: dt.date
+    held: HeldSlot, target: Target, result: SymbolAnalysis | None, today: dt.date
 ) -> HeldNote | None:
     """1 銘柄の長期保有枠の注記を作る。枠に無い銘柄やティッカー指定なら None。
 
     Args:
-        held: held_long_term() の戻り値。
+        held: 実効保有のうち長期保有枠の銘柄。
         target: 分析対象。
         result: 分析結果。指標を計算しなければ None (権利落ちの判定をしない)。
         today: 判定日 (テストで注入する)。
@@ -399,28 +373,21 @@ def long_term_note(
     Returns:
         HeldNote か None。
     """
-    if target.holding is None or _ticker_key(target.ticker) not in held:
+    if target.holding is None:
         return None
-    stock, quantity = held[_ticker_key(target.ticker)]
     daily = next((f for f in (result.frames if result else ()) if f.interval == "1d"), None)
-    return held_note(
-        stock,
-        quantity,
+    return held.note(
+        target.ticker,
         today,
         prev_bar=_bar_date(daily.prev_bar) if daily else None,
         last_bar=_bar_date(daily.last_bar) if daily else None,
     )
 
 
-def _ticker_key(ticker: str) -> str:
-    """LONG_TERM_STOCKS と照合するためにティッカーを正規化する。"""
-    return str(ticker).upper().removesuffix(".T")
-
-
 def main() -> None:
     """引数の銘柄 (省略時は保有全銘柄) を順に分析する。"""
     parser = argparse.ArgumentParser(description="保有/指定銘柄のテクニカル分析")
-    parser.add_argument("--market", default="all", choices=["jp", "us", "all"])
+    parser.add_argument("--market", default="all", choices=[*MARKETS, "all"])
     parser.add_argument(
         "--holdings-only",
         action="store_true",
@@ -438,7 +405,7 @@ def main() -> None:
         parser.error("--holdings-only は保有モード専用で、ティッカーと同時に指定できない")
 
     effective: EffectiveHoldings | None = None
-    held: HeldLongTerm = {}
+    held = HeldSlot()
     today = dt.date.today()
     if args.tickers:
         # 4 桁コードだけでは何の会社か分からないので、日本株には名前を付ける
@@ -456,7 +423,8 @@ def main() -> None:
             if args.market == "all" or holding["market"] == args.market
         ]
         targets = [holding_target(h) for h in holdings]
-        held = held_long_term(holdings, LONG_TERM_STOCKS)
+        # 設定の書式の警告は screen.py が出すので、ここでは読めた銘柄だけを使う
+        held = HeldSlot.of(parse_long_term(LONG_TERM_STOCKS)[0], holdings)
         if not args.json:
             if not holdings:
                 hint = "" if args.holdings_only else "ティッカーを引数で指定すること。"

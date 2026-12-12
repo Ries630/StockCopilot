@@ -37,6 +37,7 @@ import pandas as pd
 
 from config.universe import MIN_BREAK_IN_ATR, MIN_MOVE_IN_ATR, UNIVERSE_JP, UNIVERSE_US
 from lib.datasource import fetch_ohlcv
+from lib.market_observation import MARKETS
 from screen import BARS_FOR_JUDGE, Rejection, judge
 
 HORIZONS = (5, 20)
@@ -151,7 +152,7 @@ def format_details(observations: Iterable[Observation]) -> list[str]:
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--market", choices=["jp", "us", "all"], default="all")
+    p.add_argument("--market", choices=[*MARKETS, "all"], default="all")
     p.add_argument("--min-move", type=float, default=MIN_MOVE_IN_ATR, help="MIN_MOVE_IN_ATR")
     p.add_argument("--min-break", type=float, default=MIN_BREAK_IN_ATR, help="MIN_BREAK_IN_ATR")
     p.add_argument("--bars", type=int, default=750, help="銘柄ごとに取得する確定足の本数")
