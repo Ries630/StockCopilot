@@ -526,7 +526,7 @@ def test_long_term_holding_gets_note_with_summed_shares(
 def test_long_term_note_matches_suffixed_holding_ticker(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """保有の行が ``.T`` 付きや小文字でも、長期保有枠の銘柄として株数を合算する。"""
+    """保有の行が ``.T`` 付きでも、長期保有枠の銘柄として株数を合算する。"""
     _long_term_setup(monkeypatch, ["--json"])
     rows = _long_term_rows()
     rows[0]["ticker"] = "9999.T"
