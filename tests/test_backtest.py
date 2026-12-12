@@ -365,6 +365,42 @@ def test_episodes_count_business_days_of_each_market() -> None:
     assert out["episodes"] == 1
 
 
+def _passing_bars(jump: float) -> pd.DataFrame:
+    """最終日だけ大きく動いて通過条件を満たす日足。"""
+    df = _bars(80, seed=3)
+    df.iloc[-1, df.columns.get_loc("close")] = df["close"].iloc[-2] * jump
+    df.iloc[-1, df.columns.get_loc("adj_close")] = df["close"].iloc[-1]
+    df.iloc[-1, df.columns.get_loc("high")] = df["close"].iloc[-1] * 1.01
+    return df
+
+
+def test_replay_caps_only_candidates_of_updated_markets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """上限は screen.select_candidates() と同じく、確定足が更新された市場の候補だけにかける。
+
+    未更新の市場の候補は score が高くても枠を使わない。``bar_status`` の無い古いレポートは
+    全市場から選ぶ。
+    """
+    monkeypatch.setattr(backtest, "MAX_CANDIDATES", 1)
+    jp, us = _passing_bars(1.5), _passing_bars(1.3)
+    _write(tmp_path, "1111.T", jp)
+    _write(tmp_path, "AAA", us)
+    members = [
+        backtest.Member("1111.T", "1111", "jp", "watch"),
+        backtest.Member("AAA", "AAA", "us", "watch"),
+    ]
+    generated = (us.index[-1] + pd.Timedelta(days=2)).tz_localize("UTC").isoformat()
+    report = {"date": str(us.index[-1].date()), "generated_at": generated, "holdings": []}
+
+    def selected(rep: dict) -> dict:
+        return {r["market"]: r["selected"] for r in backtest.replay_screen(tmp_path, rep, members)}
+
+    stale_jp = {"jp": {"status": "unchanged"}, "us": {"status": "updated"}}
+    assert selected({**report, "bar_status": stale_jp}) == {"jp": False, "us": True}
+    assert selected(report) == {"jp": True, "us": False}
+
+
 def _label_rows(verdict: str, n: int, excess: float) -> list[dict]:
     """銘柄ごとに 1 行の判断ラベル (= 独立エピソード n 件)。"""
     return [
