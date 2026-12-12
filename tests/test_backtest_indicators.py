@@ -160,7 +160,7 @@ def test_daily_shuffle_permutes_within_each_day_and_market() -> None:
             "x": rng.normal(size=180),
         }
     )
-    out = bi.shuffled(panel, "x", np.random.default_rng(1), persistent=False)
+    out = bi.shuffled(panel, "x", np.random.default_rng(1), "day")
     for _, idx in panel.groupby(["date", "market"]).groups.items():
         assert sorted(out.loc[idx]) == sorted(panel.loc[idx, "x"])
     assert not np.allclose(out, panel["x"])
@@ -185,3 +185,84 @@ def test_kappa_is_one_on_agreement_and_zero_on_independent_labels() -> None:
     k, n = bi.kappa(a, pd.Series(rng.permutation(a.to_numpy())))
     assert n == 3000
     assert abs(k) < 0.05
+
+
+@pytest.mark.parametrize("period", ["month", "year"])
+def test_persistent_shuffle_borrows_one_symbol_for_the_whole_period(period: str) -> None:
+    """続く入れ替えは、(期間, 市場) の間ずっと同じ銘柄の読みを借り、市場をまたがない。"""
+    days = pd.bdate_range("2020-01-01", periods=300)
+    syms = list("ABCDEF")
+    panel = pd.DataFrame(
+        {
+            "date": np.repeat(days, 6),
+            "market": np.tile(["jp", "jp", "jp", "us", "us", "us"], 300),
+            "symbol": np.tile(syms, 300),
+        }
+    )
+    # 読みに銘柄の番号を入れておくと、どの銘柄から借りたかが値で分かる
+    panel["x"] = panel["symbol"].map({s: i for i, s in enumerate(syms)}).astype(float)
+    out = bi.shuffled(panel, "x", np.random.default_rng(3), period)
+    key = panel["date"].dt.year if period == "year" else panel["date"].dt.to_period("M")
+    borrowed = out.groupby([key, panel["symbol"]]).nunique()
+    assert (borrowed == 1).all()
+    for _, idx in panel.groupby(["date", "market"]).groups.items():
+        assert sorted(out.loc[idx]) == sorted(panel.loc[idx, "x"])
+    assert not np.allclose(out, panel["x"])
+
+
+def test_placebo_periods_pick_the_shortest_period_the_reading_forgets() -> None:
+    """自己相関が上限を下回る最も短い期間を選び、1 年で忘れない読みは全期間で固定する。"""
+    rng = np.random.default_rng(7)
+    days = pd.bdate_range("2015-01-01", periods=1500)
+    frames = []
+    for i in range(6):
+        n = len(days)
+        noise = rng.normal(size=n)
+        slow = np.cumsum(rng.normal(size=n)) * 0.05 + i  # 銘柄ごとの水準が長く続く
+        frames.append(
+            pd.DataFrame(
+                {"date": days, "symbol": f"S{i}", "d_rsi": 50 + 10 * noise, "w_close_ema200": slow}
+            )
+        )
+    dev = pd.concat(frames, ignore_index=True)
+    for c in bi.CONTINUOUS:
+        if c not in dev:
+            dev[c] = rng.normal(size=len(dev))
+    for c in ("d_bb_pctb", "d_stochrsi", "w_close_ema20", "w_close_ema50", "w_di_diff"):
+        if c not in dev:
+            dev[c] = rng.normal(size=len(dev))
+    periods = bi.placebo_periods(dev)
+    assert periods["d_rsi"] == "month"
+    assert periods["w_close_ema200"] == "all"
+
+
+def test_residualize_removes_a_return_driven_by_a_factor() -> None:
+    """因子の順位だけで決まるリターンは、因子を除くと残差がほぼ 0 になる。"""
+    rng = np.random.default_rng(5)
+    n_days, n_sym = 40, 8
+    panel = pd.DataFrame(
+        {
+            "date": np.repeat(pd.bdate_range("2020-01-01", periods=n_days), n_sym),
+            "market": "jp",
+            "f_ret5": rng.normal(size=n_days * n_sym),
+            "f_mom12_1": rng.normal(size=n_days * n_sym),
+            "f_atr_pct": rng.normal(size=n_days * n_sym),
+        }
+    )
+    rank = panel.groupby("date")["f_mom12_1"].rank()
+    panel["r10"] = 0.01 * (rank - rank.groupby(panel["date"]).transform("mean"))
+    res = bi.residualize(panel, "r10")
+    assert res.abs().max() < 1e-12
+    noise = rng.normal(0, 0.01, len(panel))
+    res2 = bi.residualize(panel.assign(r10=panel["r10"] + noise), "r10")
+    assert res2.abs().max() > 1e-4
+
+
+def test_holm_scales_the_smallest_p_by_the_number_of_tests_and_stays_monotone() -> None:
+    """Holm の補正は小さい順に (m - i) 倍し、順序を崩さず 1 で頭打ちにする。"""
+    adj = bi.holm({"a": 0.01, "b": 0.04, "c": 0.03, "d": float("nan")})
+    assert adj["a"] == pytest.approx(0.03)
+    assert adj["c"] == pytest.approx(0.06)
+    assert adj["b"] == pytest.approx(0.06)
+    assert "d" not in adj
+    assert bi.holm({"a": 0.6, "b": 0.7}) == {"a": 1.0, "b": 1.0}

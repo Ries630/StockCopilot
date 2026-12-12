@@ -4,8 +4,9 @@
 # ///
 """analyze.py の指標の読み方に予測力があるかを検証する。
 
-仮説・指標・合格基準・期間は docs/backtest/indicators-preregistration.md に固定し、
-このスクリプトはその基準どおりに数値を出すだけで、基準を持たない。
+仮説・指標・合格基準・期間は docs/backtest/indicators-preregistration.md に固定する。
+このスクリプトはその基準どおりに数値を出す。条件の一覧と最小の効果量は、事前登録の写しを
+``PREREGISTERED`` と ``MIN_EFFECT`` に持つ。
 取得 (fetch) だけがネットワークを使い、残りはキャッシュ (data/backtest-long/、追跡対象外)
 だけで動く。
 
@@ -14,6 +15,7 @@
     uv run backtest_indicators.py parity --repo …      # 本番の compute() との一致
     uv run backtest_indicators.py calibrate --repo …   # 偽の読みでの偽陽性率と効果の回復
     uv run backtest_indicators.py candidates --repo …  # κ と検出できる最小の効果量
+    uv run backtest_indicators.py measure --repo …     # 事前登録した条件を開発期間で測る
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import argparse
 import json
 from collections.abc import Iterable
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -515,16 +518,25 @@ EMA200 との乖離) を 1 つずつ選ぶ。"""
 
 CALIBRATION_RUNS = 200
 
+PLACEBO_RUNS = 200
+"""判定に使う偽の信号の本数。z 値の分母 (偽の信号の統計の標準偏差) を見積もる。"""
 
-def shuffled(panel: pd.DataFrame, col: str, rng: np.random.Generator, persistent: bool):
+PERIODS = ("day", "month", "year")
+"""偽の信号で銘柄の対応を固定する長さ。day は日ごとに入れ替え、month と year は
+(月か年, 市場) ごとに銘柄の対応を 1 つ決めてその間固定する。"""
+
+
+def shuffled(panel: pd.DataFrame, col: str, rng: np.random.Generator, period: str) -> pd.Series:
     """読みを銘柄の間で入れ替えた偽の読み (予測力が無いことが分かっている信号) を返す。
 
+    本物の読みは日をまたいで続く。続く信号は同じ銘柄の固有のリターンの塊を拾うので、
+    予測力が無くても統計が大きく振れる。続き方を保ったまま予測力だけを消すために、
+    ``period`` の間は銘柄の対応を固定する。
+
     Args:
-        persistent: False なら (日, 市場) ごとに入れ替える。True なら (年, 市場) ごとに
-            銘柄の対応を 1 つ決めて 1 年間固定する。本物の読みは日をまたいで続くので、
-            続き方を保ったまま予測力だけを消すには後者が要る。
+        period: ``PERIODS`` のどれかか、開発期間の全体で対応を固定する ``all``。
     """
-    if not persistent:
+    if period == "day":
         # 同じ (日, 市場) の行を、元の並びと乱数の並びの 2 通りで並べ、値を付け替える
         group = panel.groupby(["date", "market"]).ngroup().to_numpy()
         order = np.lexsort((np.arange(len(panel)), group))
@@ -533,67 +545,164 @@ def shuffled(panel: pd.DataFrame, col: str, rng: np.random.Generator, persistent
         out = np.empty_like(values)
         out[order] = values[mixed]
         return pd.Series(out, index=panel.index)
-    year = panel["date"].dt.year
-    src = panel.set_index(["symbol", "date"])[col]
-    mapped = pd.Series(np.nan, index=panel.index)
-    for (_, _), g in panel.groupby([year, panel["market"]]):
-        syms = g["symbol"].unique()
-        perm = dict(zip(syms, rng.permutation(syms), strict=True))
-        keys = pd.MultiIndex.from_arrays([g["symbol"].map(perm), g["date"]])
-        mapped.loc[g.index] = src.reindex(keys).to_numpy()
-    return mapped
+    if period == "all":
+        key = pd.Series(0, index=panel.index)
+    else:
+        key = panel["date"].dt.year if period == "year" else panel["date"].dt.to_period("M")
+    df = pd.DataFrame({"key": key, "market": panel["market"], "symbol": panel["symbol"]})
+    pairs = df.drop_duplicates().sort_values(["key", "market", "symbol"]).reset_index(drop=True)
+    # (期間, 市場) ごとに銘柄の並びを乱数で並べ替えて、元の銘柄から借りる銘柄への対応を作る
+    grp = pairs.groupby(["key", "market"], sort=False).ngroup().to_numpy()
+    mixed = np.lexsort((rng.random(len(pairs)), grp))
+    pairs["src"] = pairs["symbol"].to_numpy()[mixed]
+    src = df.merge(pairs, on=["key", "market", "symbol"], how="left")["src"].to_numpy()
+    values = pd.Series(
+        panel[col].to_numpy(), index=pd.MultiIndex.from_arrays([panel["symbol"], panel["date"]])
+    )
+    looked = values.reindex(pd.MultiIndex.from_arrays([src, panel["date"].to_numpy()]))
+    return pd.Series(looked.to_numpy(), index=panel.index)
+
+
+def q_spread_mean(panel: pd.DataFrame, col: str, ret: str = "r10") -> float:
+    """読みの五分位の差 (上位 1/5 − 下位 1/5 のリターン) の、日付で平均した値。"""
+    d = by_date(cross_section(panel, col, ret)["q_spread"])
+    return float(d["s"].sum() / d["w"].sum()) if len(d) else float("nan")
+
+
+def ic_mean(panel: pd.DataFrame, col: str, ret: str = "r10") -> float:
+    """ランク IC の、日付で平均した値。"""
+    d = by_date(cross_section(panel, col, ret)["ic"])
+    return float(d["s"].sum() / d["w"].sum()) if len(d) else float("nan")
+
+
+def event_mean(
+    panel: pd.DataFrame, col: str, ret: str = "r10", control: str | None = "c10"
+) -> float:
+    """条件 (``col`` が 0.5 を超える行) の超過リターンの、日付で平均した値。
+
+    Args:
+        ret: リターンの列。
+        control: 引く無作為対照の列。None なら引かない (因子を除いた残差は断面の平均が 0 なので
+            引くものが要らない)。
+    """
+    ev = panel[panel[col] > 0.5]
+    if ev.empty:
+        return float("nan")
+    ex = ev[ret] - ev[control] if control else ev[ret]
+    d = by_date(ex.set_axis(pd.MultiIndex.from_frame(ev[["date", "market"]])))
+    return float(d["s"].sum() / d["w"].sum()) if len(d) else float("nan")
+
+
+def placebo_test(
+    panel: pd.DataFrame, col: str, stat, period: str, runs: int = PLACEBO_RUNS, seed: int = bt.SEED
+) -> dict:
+    """統計を、続き方を保った偽の信号の分布と比べる。
+
+    偽の信号 (``shuffled(period)``) で同じ統計を ``runs`` 回計算し、その平均と標準偏差で
+    z 値を出す。区間は推定値 ± 1.96 × 標準偏差、検出できる最小の効果量 (検出力 80%・両側 5%) は
+    標準偏差の 2.8 倍。
+
+    Args:
+        stat: ``stat(panel, col)`` が数値を返す関数 (``q_spread_mean`` など)。
+        period: 偽の信号で銘柄の対応を固定する長さ (``PERIODS``)。
+
+    Returns:
+        estimate / placebo_mean / placebo_sd / z / p / lo / hi / mde。
+    """
+    rng = np.random.default_rng(seed)
+    est = stat(panel, col)
+    null = np.array(
+        [stat(panel.assign(**{col: shuffled(panel, col, rng, period)}), col) for _ in range(runs)]
+    )
+    null = null[np.isfinite(null)]
+    mu, sd = float(null.mean()), float(null.std(ddof=1))
+    z = (est - mu) / sd if sd > 0 else float("nan")
+    p = float(2 * (1 - NormalDist().cdf(abs(z)))) if np.isfinite(z) else float("nan")
+    return {
+        "estimate": est,
+        "placebo_mean": mu,
+        "placebo_sd": sd,
+        "z": z,
+        "p": p,
+        "lo": est - 1.96 * sd,
+        "hi": est + 1.96 * sd,
+        "mde": 2.8 * sd,
+    }
 
 
 def calibrate(
     panel: pd.DataFrame,
     bases: tuple[str, ...],
     runs: int,
-    blocks: tuple[int, ...] = (1, BLOCK),
+    blocks: tuple[int, ...] = (1, BLOCK, 60),
     h: int = bt.PRIMARY_H,
     seed: int = bt.SEED,
 ) -> dict:
-    """偽の読みで、95% 区間が 0 を外れる率 (偽陽性率) と、埋め込んだ効果の回復を測る。
+    """偽の読みで、判定の方法ごとの偽陽性率と、埋め込んだ効果の回復を測る。
 
     本物の読みのリターンは見ない。偽の読みは本物の読み (``bases``) を銘柄の間で入れ替えて作る。
+    判定の方法は 2 つ比べる。
+
+    - 日付のブロックブートストラップの区間 (ブロック長 ``blocks``) が 0 を外れる率。
+    - 偽の信号の分布を帰無にした z 値 (``placebo_test`` と同じ) の絶対値が 1.96 を超える率。
+      偽の読みの続き方 (行) と、帰無にする偽の信号の続き方 (列) の組み合わせごとに出す。
+      同じ組み合わせは 1 本を除いた残りの分布で判定する。
 
     Returns:
-        統計 (ic / q_spread / slope / 二値条件) × 区間の取り方 (ブロック長) × 入れ替え方ごとの
-        偽陽性率と、埋め込んだ効果の推定値。
+        fpr_block / fpr_placebo / placebo_sd と、埋め込んだ効果の回復 (recovery)。
     """
     rng = np.random.default_rng(seed)
     ret = f"r{h}"
-    out: dict = {"runs": runs, "fpr": {}, "recovery": {}}
-    hits: dict = {}
+    stats = ("ic", "q_spread", "slope", "event")
+    out: dict = {"runs": runs, "fpr_block": {}, "fpr_placebo": {}, "placebo_sd": {}}
+    means: dict = {}
     for base in bases:
-        for persistent in (False, True):
-            kind = f"{base}/{'persistent' if persistent else 'daily'}"
+        for period in PERIODS:
             for r in range(runs):
-                fake = shuffled(panel, base, rng, persistent)
-                df = panel.assign(fake=fake)
+                df = panel.assign(fake=shuffled(panel, base, rng, period))
                 cs = cross_section(df, "fake", ret)
                 ev = event_excess(df, top_fifth(df, "fake"), h)
-                for stat in ("ic", "q_spread", "slope", "event"):
+                for stat in stats:
                     daily = ev if stat == "event" else by_date(cs[stat])
+                    means.setdefault((base, period, stat), []).append(
+                        float(daily["s"].sum() / daily["w"].sum())
+                    )
                     for b in blocks:
                         _, lo, hi, _ = block_bootstrap(daily, b, n_boot=1000, seed=seed + r)
-                        key = f"{stat}/block{b}/{kind}"
-                        hits.setdefault(key, []).append(lo > 0 or hi < 0)
-    out["fpr"] = {k: float(np.mean(v)) for k, v in hits.items()}
-    # 効果の回復: 偽の読みの上位 1/5 に +delta を足し、事象の平均と区間で取り戻せるか
+                        key = f"{stat}/block{b}/{base}/{period}"
+                        out["fpr_block"].setdefault(key, []).append(lo > 0 or hi < 0)
+    out["fpr_block"] = {k: float(np.mean(v)) for k, v in out["fpr_block"].items()}
+    for (base, fake_p, stat), m in means.items():
+        m = np.array(m)
+        out["placebo_sd"][f"{stat}/{base}/{fake_p}"] = float(m.std(ddof=1))
+        for null_p in PERIODS:
+            null = np.array(means[(base, null_p, stat)])
+            if null_p == fake_p:
+                hit = [
+                    abs(m[i] - np.delete(null, i).mean()) > 1.96 * np.delete(null, i).std(ddof=1)
+                    for i in range(len(m))
+                ]
+            else:
+                hit = np.abs(m - null.mean()) > 1.96 * null.std(ddof=1)
+            out["fpr_placebo"][f"{stat}/{base}/fake_{fake_p}/null_{null_p}"] = float(np.mean(hit))
+    # 効果の回復: 1 年続く偽の読みの上位 1/5 に +delta を足し、事象の平均と z 値で取り戻せるか
     delta = 0.005
+    null = np.array(means[(bases[-1], "year", "event")])
+    sd = null.std(ddof=1)
     rec = []
     for r in range(min(runs, 20)):
-        fake = shuffled(panel, bases[0], rng, True)
-        df = panel.assign(fake=fake)
+        df = panel.assign(fake=shuffled(panel, bases[-1], rng, "year"))
         top = top_fifth(df, "fake")
         df[ret] = df[ret] + delta * top
         df["top"] = top
         # 対照も効果を含んだリターンから引き直す (対照の約 2 割が上位 1/5 なので、期待値は
         # delta × 0.8 になる)。add_controls は行を並べ替えるので、条件は列で持ち運ぶ
         df = bt.add_controls(df.drop(columns=[f"c{x}" for x in bt.HORIZONS]), seed=seed + r)
-        ev = event_excess(df, df["top"], h)
-        mean, lo, hi, _ = block_bootstrap(ev, BLOCK, n_boot=1000, seed=r)
-        rec.append({"mean": mean, "covered": lo <= delta * 0.8 <= hi, "detected": lo > 0})
+        d = event_excess(df, df["top"], h)
+        m = float(d["s"].sum() / d["w"].sum())
+        rec.append(
+            {"mean": m, "covered": abs(m - delta * 0.8) <= 1.96 * sd, "detected": m > 1.96 * sd}
+        )
     rec = pd.DataFrame(rec)
     out["recovery"] = {
         "embedded": delta,
@@ -736,43 +845,80 @@ def screened(panel: pd.DataFrame) -> pd.Series:
     )
 
 
-def detectable(
-    panel: pd.DataFrame, flag: pd.Series, h: int = bt.PRIMARY_H, seed: int = bt.SEED
-) -> dict:
-    """条件が本物の効果を持たないときの区間の幅から、検出できる最小の効果量を出す。
+PERIOD_LAGS = {"month": 21, "year": 252}
+"""偽の信号で対応を固定する期間の長さ (営業日)。"""
 
-    条件の値を (年, 市場) ごとに銘柄の間で入れ替え (``shuffled(persistent=True)``)、件数と
-    続き方を保ったまま予測力を消してから、ブロックブートストラップの区間の半幅を測る。
-    検出力 80%・両側 5% の最小の効果量は、標準誤差 (半幅 / 1.96) の 2.8 倍。
-    本物の条件のリターンは見ない。
+MAX_AUTOCORR = 0.25
+"""偽の信号の期間を決める自己相関の上限。この長さ離れた日の読みとの相関がこれを下回る
+最も短い期間を選ぶ。"""
+
+
+def placebo_periods(dev: pd.DataFrame) -> dict[str, str]:
+    """読みと二値条件ごとに、帰無にする偽の信号の続き方 (``PERIODS`` か all) を決める。
+
+    銘柄の中で ``PERIOD_LAGS`` だけ離れた日の値との相関 (自己相関) が ``MAX_AUTOCORR`` を
+    下回る最も短い期間を選ぶ。1 年離れても下回らない読みは、開発期間の全体で対応を固定する
+    (all)。偽の信号が本物より短くしか続かないと、偽陽性が名目を超える (較正で確かめた)。
+    リターンは見ない。
+
+    Args:
+        dev: 開発期間の全行 (母集団に絞る前)。銘柄の中の自己相関を、日付の並びのまま測る。
     """
-    rng = np.random.default_rng(seed)
-    df = panel.assign(_flag=flag.astype(float))
-    fake = shuffled(df, "_flag", rng, persistent=True) > 0.5
-    mean, lo, hi, days = block_bootstrap(event_excess(df, fake, h), BLOCK, n_boot=1000, seed=seed)
-    ev = df[flag.fillna(False).astype(bool)]
-    bd = {d: i for i, d in enumerate(np.sort(panel["date"].unique()))}
+    df = dev.sort_values(["symbol", "date"])
+    values = {c: df[c].astype(float) for c in CONTINUOUS}
+    for k, v in binary_conditions(df).items():
+        values[k] = v.fillna(False).astype(float)
+    g = df["symbol"]
+    out = {}
+    for name, x in values.items():
+        out[name] = "all"
+        for period, lag in PERIOD_LAGS.items():
+            if x.corr(x.groupby(g).shift(lag)) < MAX_AUTOCORR:
+                out[name] = period
+                break
+    return out
+
+
+def detectable(
+    dev: pd.DataFrame, mask: pd.Series, flag: pd.Series, period: str, runs: int = 100
+) -> dict:
+    """二値条件の件数と、偽の信号の分布から出した検出できる最小の効果量。本物のリターンは見ない。
+
+    偽の信号は開発期間の全行で入れ替えてから母集団 (``mask``) に絞る (``measure`` と同じ)。
+    """
+    df = dev.assign(_flag=flag.fillna(False).astype(float))
+    rng = np.random.default_rng(bt.SEED)
+
+    def stat(d: pd.DataFrame) -> float:
+        return event_mean(d[mask], "_flag")
+
+    null = np.array(
+        [stat(df.assign(_flag=shuffled(df, "_flag", rng, period))) for _ in range(runs)]
+    )
+    ev = df[mask & (df["_flag"] > 0.5)]
+    bd = {d: i for i, d in enumerate(np.sort(dev["date"].unique()))}
     n_ep = bt.episodes(ev["date"].map(bd), ev["symbol"]) if len(ev) else 0
-    se = (hi - lo) / 2 / 1.96 if lo is not None else None
+    sd = float(np.nanstd(null, ddof=1))
     return {
         "events": int(len(ev)),
         "episodes": int(n_ep),
-        "share": float(flag.fillna(False).mean()),
-        "se": se,
-        "mde": 2.8 * se if se is not None else None,
+        "share": float(df.loc[mask, "_flag"].mean()),
+        "period": period,
+        "se": sd,
+        "mde": 2.8 * sd,
     }
 
 
-def detectable_ic(panel: pd.DataFrame, col: str, h: int = bt.PRIMARY_H, seed: int = bt.SEED):
-    """読みを入れ替えて予測力を消したときの、ランク IC と五分位の差の検出できる最小の値。"""
-    rng = np.random.default_rng(seed)
-    fake = panel.assign(_x=shuffled(panel, col, rng, persistent=True))
-    cs = cross_section(fake, "_x", f"r{h}")
-    out = {"dates": int(cs.index.get_level_values("date").nunique())}
-    for stat in ("ic", "q_spread"):
-        _, lo, hi, _ = block_bootstrap(by_date(cs[stat]), BLOCK, n_boot=1000, seed=seed)
-        out[f"mde_{stat}"] = 2.8 * (hi - lo) / 2 / 1.96
-    return out
+def detectable_q(panel: pd.DataFrame, col: str, period: str, runs: int = 100) -> dict:
+    """連続値の読みの五分位の差について、偽の信号の分布から出した検出できる最小の値。"""
+    rng = np.random.default_rng(bt.SEED)
+    null = np.array(
+        [
+            q_spread_mean(panel.assign(_x=shuffled(panel, col, rng, period)), "_x")
+            for _ in range(runs)
+        ]
+    )
+    return {"period": period, "se": float(null.std(ddof=1)), "mde": 2.8 * float(null.std(ddof=1))}
 
 
 def dev_mask(panel: pd.DataFrame) -> pd.Series:
@@ -799,16 +945,226 @@ def candidates(repo: Path, panel: pd.DataFrame) -> dict:
         }
     }
     dev = panel[dev_mask(panel)]
-    pops = {"all": dev, "screened": dev[screened(dev)]}
+    periods = placebo_periods(dev)
+    conds = binary_conditions(dev)
+    out["periods"] = periods
     out["power"] = {}
-    for name, pop in pops.items():
-        conds = binary_conditions(pop)
+    for name, mask in (("all", pd.Series(True, index=dev.index)), ("screened", screened(dev))):
         out["power"][name] = {
-            "rows": len(pop),
-            "binary": {k: detectable(pop, v) for k, v in conds.items()},
-            "continuous": {c: detectable_ic(pop, c) for c in CONTINUOUS} if name == "all" else {},
+            "rows": int(mask.sum()),
+            "binary": {k: detectable(dev, mask, v, periods[k]) for k, v in conds.items()},
+            # 通過銘柄は 1 日の銘柄数が少なく断面が組めないので、連続値は全体だけで測る
+            "continuous": {c: detectable_q(dev, c, periods[c]) for c in CONTINUOUS}
+            if name == "all"
+            else {},
         }
     return out
+
+
+# --- 開発期間の測定 (事前登録 docs/backtest/indicators-preregistration.md) -------------
+
+FACTORS = ("f_ret5", "f_mom12_1", "f_atr_pct")
+"""除く既知のファクター: 短期リバーサル、12-1 モメンタム、ボラティリティ。"""
+
+
+def residualize(panel: pd.DataFrame, ret: str, factors: tuple[str, ...] = FACTORS) -> pd.Series:
+    """(日, 市場) ごとに、リターンを因子の順位 (標準化) と切片へ回帰した残差を返す。
+
+    因子のどれかが欠けた行と、断面が ``MIN_CROSS_SECTION`` 未満の (日, 市場) は欠けにする。
+    残差は断面ごとに平均 0 になるので、無作為対照を引かずに超過リターンとして使える。
+    """
+    cols = [ret, *factors]
+    df = panel[["date", "market", *cols]].dropna()
+    g = df.groupby(["date", "market"])
+    df = df[g[ret].transform("size") >= MIN_CROSS_SECTION]
+    g = df.groupby(["date", "market"])
+    z = {}
+    for f in factors:
+        r = g[f].rank(method="average")
+        gr = r.groupby([df["date"], df["market"]])
+        z[f] = ((r - gr.transform("mean")) / gr.transform("std")).fillna(0.0)
+    out = pd.Series(np.nan, index=panel.index)
+    keys = g.ngroup().to_numpy()
+    x = np.column_stack([np.ones(len(df)), *(z[f].to_numpy() for f in factors)])
+    y = df[ret].to_numpy()
+    res = np.empty(len(df))
+    order = np.argsort(keys, kind="stable")
+    bounds = np.flatnonzero(np.diff(keys[order])) + 1
+    for idx in np.split(order, bounds):
+        beta, *_ = np.linalg.lstsq(x[idx], y[idx], rcond=None)
+        res[idx] = y[idx] - x[idx] @ beta
+    out.loc[df.index] = res
+    return out
+
+
+def holm(pvalues: dict[str, float]) -> dict[str, float]:
+    """Holm の方法で多重比較を補正した p 値 (単調にそろえ、1 で頭打ち)。欠けた p は数えない。"""
+    items = sorted(((p, k) for k, p in pvalues.items() if np.isfinite(p)))
+    m = len(items)
+    out, running = {}, 0.0
+    for i, (pv, k) in enumerate(items):
+        running = max(running, min(1.0, (m - i) * pv))
+        out[k] = running
+    return out
+
+
+def regime(repo: Path, panel: pd.DataFrame) -> pd.Series:
+    """地合い: その日の指数 (日本株 = 1306.T、米国株 = SPY) の終値が日足 EMA200 より上か。"""
+    out = pd.Series(pd.NA, index=panel.index, dtype="object")
+    for market, sym in bt.BENCHMARKS.items():
+        idx = bt.adjusted(bt.load_bars(repo, sym, LONG_CACHE))
+        above = (idx["close"] > windowed_ema(idx["close"], 200, HISTORY_BARS)).map(
+            {True: "above", False: "below"}
+        )
+        m = panel["market"] == market
+        out.loc[m] = panel.loc[m, "date"].map(above).to_numpy()
+    return out
+
+
+def breakdown(pop: pd.DataFrame, flag: pd.Series | None, col: str | None) -> dict:
+    """年・市場・地合いごとの推定値と件数 (区間は出さない。符号のそろい方を見る記述)。"""
+    out = {}
+    for key in ("year", "market", "regime"):
+        groups = pop["date"].dt.year if key == "year" else pop[key]
+        rows = {}
+        for g, sub in pop.groupby(groups):
+            if flag is not None:
+                f = flag.loc[sub.index]
+                rows[str(g)] = {
+                    "estimate": event_mean(sub.assign(_f=f.astype(float)), "_f"),
+                    "events": int(f.sum()),
+                }
+            else:
+                rows[str(g)] = {"estimate": q_spread_mean(sub, col), "rows": len(sub)}
+        out[key] = rows
+    return out
+
+
+def measure(repo: Path, panel: pd.DataFrame, conditions: dict, min_effect: float) -> dict:
+    """事前登録した条件を開発期間で測る。
+
+    Args:
+        conditions: 測る条件。continuous = 読みの一覧、binary = 全体の母集団で測る二値条件、
+            screened = スクリーナー通過の母集団で測る二値条件。
+        min_effect: 判断基準を変える価値があるとみなす、費用差し引き後の t+10 の最小の効果量。
+
+    Returns:
+        条件ごとの推定値・偽の信号による z 値と p 値・Holm 補正後の p 値・因子を除いた値・
+        費用差し引き後の値・内訳と、合否。
+    """
+    dev = panel[dev_mask(panel)].copy()
+    dev["regime"] = regime(repo, dev)
+    for h in bt.HORIZONS:
+        dev[f"r{h}_res"] = residualize(dev, f"r{h}")
+    scr = screened(dev)
+    flags = binary_conditions(dev)
+    periods = placebo_periods(dev)
+    cost = dev["market"].map(bt.COST)
+    results: dict = {}
+    for col in conditions["continuous"]:
+        period = periods[col]
+        res = {
+            "population": "all",
+            "kind": "continuous",
+            "period": period,
+            "primary": placebo_test(dev, col, q_spread_mean, period),
+            "factor_removed": placebo_test(
+                dev, col, lambda d, c: q_spread_mean(d, c, "r10_res"), period
+            ),
+            "ic": ic_mean(dev, col),
+            "horizons": {h: q_spread_mean(dev, col, f"r{h}") for h in bt.HORIZONS},
+            "cost": float(cost[dev[col].notna()].mean()),
+            "breakdown": breakdown(dev, None, col),
+        }
+        results[f"all/{col}"] = res
+    for pop_name, names in (("all", conditions["binary"]), ("screened", conditions["screened"])):
+        mask = scr if pop_name == "screened" else pd.Series(True, index=dev.index)
+        for name in names:
+            flag = flags[name].fillna(False).astype(bool)
+            period = periods[name]
+            # 偽の信号は開発期間の全行で入れ替えてから母集団に絞る (他の銘柄の本物の読みを借りる)
+            df = dev.assign(_f=flag.astype(float))
+
+            def stat(
+                d: pd.DataFrame, c: str, ret: str = "r10", ctrl: str | None = "c10", m=mask
+            ) -> float:
+                return event_mean(d[m.loc[d.index]], c, ret, ctrl)
+
+            ev = df[flag & mask]
+            bd = {d: i for i, d in enumerate(np.sort(dev["date"].unique()))}
+            results[f"{pop_name}/{name}"] = {
+                "population": pop_name,
+                "kind": "binary",
+                "period": period,
+                "events": int(len(ev)),
+                "episodes": int(bt.episodes(ev["date"].map(bd), ev["symbol"])) if len(ev) else 0,
+                "primary": placebo_test(df, "_f", stat, period),
+                "factor_removed": placebo_test(
+                    df, "_f", lambda d, c: stat(d, c, "r10_res", None), period
+                ),
+                "horizons": {h: stat(df, "_f", f"r{h}", f"c{h}") for h in bt.HORIZONS},
+                "cost": float(cost[flag & mask].mean()) if len(ev) else None,
+                "breakdown": breakdown(dev[mask], flag[mask], None),
+            }
+    adjusted = holm({k: v["primary"]["p"] for k, v in results.items()})
+    for k, v in results.items():
+        est = v["primary"]["estimate"]
+        v["p_holm"] = adjusted.get(k)
+        # 費用は向きによらず効果の大きさから引く (避ける条件も、選び直す取引に費用がかかる)
+        v["net"] = abs(est) - v["cost"] if v.get("cost") is not None and np.isfinite(est) else None
+        enough = v["kind"] == "continuous" or v["episodes"] >= bt.MIN_EPISODES
+        fr = v["factor_removed"]
+        v["verdict"] = (
+            "判断保留"
+            if not enough
+            else "合格"
+            if (
+                v["p_holm"] is not None
+                and v["p_holm"] < 0.05
+                and v["net"] is not None
+                and v["net"] >= min_effect
+                and np.sign(fr["estimate"]) == np.sign(est)
+                and abs(fr["z"]) >= 1.96
+            )
+            else "不合格"
+        )
+    return {"min_effect": min_effect, "conditions": conditions, "results": results}
+
+
+PREREGISTERED = {
+    "continuous": list(CONTINUOUS),
+    "binary": [
+        "weekly_good",
+        "weekly_bad",
+        "daily_good",
+        "daily_bad",
+        "overheat_bad",
+        "volume_good",
+        "all_good",
+        "trend_broken",
+        "above_ema200",
+        "rsi_over70",
+        "rsi_under30",
+        "adx_trend",
+    ],
+    "screened": [
+        "weekly_good",
+        "weekly_bad",
+        "daily_good",
+        "daily_bad",
+        "overheat_bad",
+        "volume_good",
+        "trend_broken",
+        "above_ema200",
+        "rsi_over70",
+        "rsi_under30",
+        "adx_trend",
+    ],
+}
+"""事前登録した条件の一覧 (docs/backtest/indicators-preregistration.md の「条件の一覧」)。"""
+
+MIN_EFFECT = 0.005
+"""判断基準を変える価値があるとみなす、費用差し引き後の t+10 の最小の効果量 (事前登録)。"""
 
 
 # --- 実行 ------------------------------------------------------------------------
@@ -862,7 +1218,7 @@ def write_out(repo: Path, name: str, result: dict) -> None:
 
 def main(argv: Iterable[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("command", choices=["fetch", "parity", "calibrate", "candidates"])
+    p.add_argument("command", choices=["fetch", "parity", "calibrate", "candidates", "measure"])
     p.add_argument(
         "--repo", type=Path, default=ROOT, help="reports/ と data/ を持つ運用中のリポジトリ"
     )
@@ -877,8 +1233,10 @@ def main(argv: Iterable[str] | None = None) -> None:
         panel = build_panel(repo)
         if args.command == "calibrate":
             result = calibrate(panel[dev_mask(panel)], CALIBRATION_BASES, CALIBRATION_RUNS)
-        else:
+        elif args.command == "candidates":
             result = candidates(repo, panel)
+        else:
+            result = measure(repo, panel, PREREGISTERED, MIN_EFFECT)
     write_out(repo, f"{args.command}.json", result)
     print(json.dumps(result, ensure_ascii=False, indent=1, default=str)[:6000])
 
