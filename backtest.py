@@ -1310,8 +1310,16 @@ def forward(repo: Path) -> dict:
 
     手順は運用期間の検証 (``ops``) と同じで、起点日だけが違う。先の足が揃っていない判断は
     数えず、件数が足りない項目は判断保留と出す。実行前に ``fetch`` でキャッシュを新しくする。
+    運用期間の項目に加え、現行の閾値の通過条件 (H1) と決算警告の捕捉率 (H4) も同じ期間で出す。
     """
-    return ops(repo, FORWARD_START, "forward.json")
+    result = ops(repo, FORWARD_START, "forward.json")
+    members = universe_members(repo)
+    panel = build_panel(repo, members)
+    mask = in_period(panel, FORWARD_START, None)
+    result["h1"] = h1(panel, mask, CURRENT)
+    result["h4"] = h4(repo, panel, members, mask)
+    write_result(repo, "forward.json", result)
+    return result
 
 
 def main(argv: Iterable[str] | None = None) -> None:
