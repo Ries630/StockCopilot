@@ -340,3 +340,26 @@ def test_repair_unit_jumps_leaves_clean_bars_untouched() -> None:
     fixed, n = backtest.repair_unit_jumps(df)
     assert n == 0
     pd.testing.assert_frame_equal(fixed, df)
+
+
+def test_episodes_count_business_days_of_each_market() -> None:
+    """日本の休場日に米国だけが開いた日は、日本株の営業日に数えない。
+
+    日本株の通過が暦の上で 6 営業日離れていても、間に日本の休場日があれば 5 営業日なので
+    1 件にまとめる。
+    """
+    us_days = pd.bdate_range("2026-03-02", periods=10)
+    jp_days = us_days.drop(us_days[3])
+    panel = pd.DataFrame(
+        {
+            "date": list(jp_days) + list(us_days),
+            "market": ["jp"] * len(jp_days) + ["us"] * len(us_days),
+            "symbol": ["A"] * len(jp_days) + ["U"] * len(us_days),
+        }
+    )
+    ev = panel[(panel["symbol"] == "A") & panel["date"].isin([us_days[0], us_days[6]])].copy()
+    ev["run_date"] = ev["date"]
+    for h in backtest.HORIZONS:
+        ev[f"r{h}"], ev[f"c{h}"], ev[f"b{h}"] = 0.0, 0.0, 0.0
+    out = backtest.summarize_events(ev, backtest.business_day_index(panel))
+    assert out["episodes"] == 1

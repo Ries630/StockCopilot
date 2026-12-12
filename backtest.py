@@ -513,9 +513,15 @@ def verdict_of(lo, hi, n_episodes: int) -> str:
     return "予測力を確認できない"
 
 
-def summarize_events(ev: pd.DataFrame, bd_index: dict) -> dict:
-    """通過イベントの、評価期間ごとの無作為対照比・指数比の超過リターンと信頼区間。"""
-    n_ep = episodes(ev["date"].map(bd_index[0]), ev["symbol"]) if len(ev) else 0
+def summarize_events(ev: pd.DataFrame, bd: dict) -> dict:
+    """通過イベントの、評価期間ごとの無作為対照比・指数比の超過リターンと信頼区間。
+
+    Args:
+        ev: 通過イベント (パネルの行)。
+        bd: ``business_day_index()`` の戻り値。独立エピソードの間隔に使う。
+    """
+    days = [bd[m][d] for m, d in zip(ev["market"], ev["date"], strict=True)]
+    n_ep = episodes(pd.Series(days, index=ev.index), ev["symbol"]) if len(ev) else 0
     out = {"events": len(ev), "episodes": n_ep}
     for h in HORIZONS:
         for key, base in (("vs_control", f"c{h}"), ("vs_index", f"b{h}")):
@@ -529,10 +535,16 @@ def summarize_events(ev: pd.DataFrame, bd_index: dict) -> dict:
     return out
 
 
-def business_day_index(panel: pd.DataFrame) -> tuple:
-    """日付 → 営業日番号 (全銘柄の和集合で数える)。エピソードの間隔に使う。"""
-    days = np.sort(panel["date"].unique())
-    return ({d: i for i, d in enumerate(days)},)
+def business_day_index(panel: pd.DataFrame) -> dict[str, dict]:
+    """市場 → (日付 → 営業日番号)。エピソードの間隔と H4 の t+10 の判定に使う。
+
+    営業日はその市場の銘柄に足がある日で数える。片方の市場だけが休場の日を、
+    休場した市場の営業日に数えないため。
+    """
+    return {
+        market: {pd.Timestamp(d): i for i, d in enumerate(np.sort(g.unique()))}
+        for market, g in panel.groupby("market")["date"]
+    }
 
 
 def in_period(panel: pd.DataFrame, start: dt.date, end: dt.date | None) -> pd.Series:
@@ -705,7 +717,7 @@ def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) 
     out: dict = {"symbols_with_earnings": int(ee["symbol"].nunique()) if len(ee) else 0}
     if ee.empty:
         return out
-    bd = business_day_index(panel)[0]
+    bd = business_day_index(panel)
     gaps_all = []
     for sym in panel["symbol"].unique():
         raw = load_bars(repo, sym)
@@ -738,8 +750,9 @@ def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) 
     covered = ev[ev["symbol"].isin(announce)]
     hits = []
     for _, row in covered.iterrows():
-        t = bd[row["date"]]
-        hits.append(any(0 < bd.get(r, -99) - t <= PRIMARY_H for r in react[row["symbol"]]))
+        days = bd[row["market"]]
+        t = days[row["date"]]
+        hits.append(any(0 < days.get(r, -99) - t <= PRIMARY_H for r in react[row["symbol"]]))
     covered = covered.assign(hit=hits)
     out["events_covered"] = len(covered)
     out["events_with_earnings_in_horizon"] = int(covered["hit"].sum())
