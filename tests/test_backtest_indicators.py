@@ -147,3 +147,41 @@ def test_load_weekly_moves_saturday_labels_to_monday(tmp_path: Path) -> None:
     ).to_csv(root / "X.csv")
     got = bi.load_weekly(tmp_path, "X")
     assert list(got.index) == [pd.Timestamp("2026-11-30"), pd.Timestamp("2026-12-07")]
+
+
+def test_daily_shuffle_permutes_within_each_day_and_market() -> None:
+    """日ごとの入れ替えは、同じ (日, 市場) の値の集まりを保ったまま並びだけを変える。"""
+    rng = np.random.default_rng(0)
+    panel = pd.DataFrame(
+        {
+            "date": np.repeat(pd.bdate_range("2020-01-01", periods=30), 6),
+            "market": np.tile(["jp", "jp", "jp", "us", "us", "us"], 30),
+            "symbol": np.tile(list("ABCDEF"), 30),
+            "x": rng.normal(size=180),
+        }
+    )
+    out = bi.shuffled(panel, "x", np.random.default_rng(1), persistent=False)
+    for _, idx in panel.groupby(["date", "market"]).groups.items():
+        assert sorted(out.loc[idx]) == sorted(panel.loc[idx, "x"])
+    assert not np.allclose(out, panel["x"])
+
+
+def test_ema200_readings_are_missing_until_the_minimum_bars() -> None:
+    """EMA200 を使う読みは、収束に要る本数に満たない行で欠ける。ほかの読みは残る。"""
+    daily = _bars(450)
+    r = bi.readings(bi.indicator_frame(daily), daily["volume"], ema200_min=400)
+    short = r["bars"] < 400
+    assert r.loc[short, "close_ema200"].isna().all()
+    assert r.loc[r["bars"] >= 400, "close_ema200"].notna().all()
+    assert not r.loc[short, "bull_stack"].fillna(False).astype(bool).any()
+    assert r.loc[short & r["bars"].notna(), "close_ema20"].notna().all()
+
+
+def test_kappa_is_one_on_agreement_and_zero_on_independent_labels() -> None:
+    """κ は完全一致で 1、評価を無関係に並べ替えるとほぼ 0 になる。"""
+    rng = np.random.default_rng(0)
+    a = pd.Series(rng.choice(["good", "warn", "bad"], 3000))
+    assert bi.kappa(a, a)[0] == pytest.approx(1.0)
+    k, n = bi.kappa(a, pd.Series(rng.permutation(a.to_numpy())))
+    assert n == 3000
+    assert abs(k) < 0.05
