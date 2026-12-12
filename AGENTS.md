@@ -21,6 +21,7 @@ cd ~/Repositories/StockCopilot
 uv run screen.py            # スクリーナー
 uv run analyze.py 7203 AAPL # 保有分析 (引数省略で保有全銘柄)
 uv run screen_followup.py --min-move 2.0 # 通過条件の事後検証 (閾値は引数で変える)
+uv run backtest.py forward --repo .  # 予測力のフォワード検証 (手順は docs/backtest/README.md)
 uv run report.py reports/YYYY-MM-DD_evening.json           # HTML レポート
 uv run notify.py reports/YYYY-MM-DD_evening.json --dry-run # Slack 通知 (確認)
 uv run run_tests.py         # テスト (ネットワークアクセスなし)
@@ -84,6 +85,10 @@ Slack 通知には `.env` が要る (`cp .env.example .env`)。未設定でも�
 - `screen_followup.py` — 通過条件の事後検証。過去の各営業日に `screen.judge()` をかけ直し、通過日起点の
   t+5 / t+20 リターンを全営業日起点と比べる。閾値を決める材料を出すだけで最適化はしない
   → [ADR-0013](docs/adr/0013-no-full-backtest.md)
+- `backtest.py` — 通過条件・判断ラベル・実約定の予測力の検証。仮説と合格基準の正は
+  `docs/backtest/preregistration.md`、手順は `docs/backtest/README.md`。
+  通過条件に無作為対照を上回る予測力は確認できず、閾値は据え置いた
+  → [ADR-0038](docs/adr/0038-keep-screen-thresholds-after-prediction-test.md)
 - `analyze.py` — 保有/指定銘柄のテクニカル分析
 - `docs/output-contract.md` — **`screen.py` / `analyze.py` の出力の読み方の正**。
   決算注記・保有の鮮度・警告の意味はここに集約する (スキル側に写経しない)
