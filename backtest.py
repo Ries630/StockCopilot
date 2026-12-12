@@ -166,12 +166,51 @@ def fetch(repo: Path) -> None:
 
 
 def load_bars(repo: Path, symbol: str) -> pd.DataFrame:
-    """キャッシュの日足を読む。無ければ空の DataFrame。"""
+    """キャッシュの日足を読み、単位の飛び (``repair_unit_jumps``) を直して返す。無ければ空。"""
     path = cache_dir(repo) / "bars" / f"{symbol}.csv"
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_csv(path, index_col="date", parse_dates=["date"])
-    return df.dropna(subset=["close"])
+    return repair_unit_jumps(df.dropna(subset=["close"]))[0]
+
+
+UNIT_FACTORS = (2, 3, 4, 5, 10, 20, 100)
+UNIT_TOLERANCE = 0.08
+MAX_DAILY_RATIO = 1.8
+
+
+def repair_unit_jumps(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """分割の調整漏れで価格の単位が途中で変わっている区間を、最新の単位に揃える。
+
+    yfinance は分割の前後で一部の日だけ調整を取りこぼすことがある (例: 10 分割の当日と翌日だけ
+    1/10 の値、それより前の年だけ 10 倍の値)。終値の前日比が 1.8 倍を超えるか 1/1.8 を下回り、
+    かつ分割でよく使う比 (2〜100) かその逆数に 8% 以内で一致する日を単位の飛びとみなし、
+    その日より前の全行にその分割比を掛ける。前の行ほど多くの飛びの比が掛かるので、
+    最新の単位が正になる。
+
+    Returns:
+        (直した日足, 直した飛びの数)。
+    """
+    ratio = (df["close"] / df["close"].shift(1)).to_numpy()
+    jumps = []
+    for i, r in enumerate(ratio):
+        if not (r > MAX_DAILY_RATIO or r < 1 / MAX_DAILY_RATIO):
+            continue
+        f = r if r > 1 else 1 / r
+        unit = next((k for k in UNIT_FACTORS if abs(f / k - 1) <= UNIT_TOLERANCE), None)
+        if unit is not None:
+            # 飛びの比そのものではなく分割比を掛ける (その日の実際の値動きを消さないため)
+            jumps.append((i, unit if r > 1 else 1 / unit))
+    if not jumps:
+        return df, 0
+    scale = np.ones(len(df))
+    for i, factor in jumps:
+        scale[:i] *= factor
+    out = df.copy()
+    for col in ("open", "high", "low", "close", "adj_close"):
+        out[col] = df[col] * scale
+    out["volume"] = df["volume"] / scale
+    return out, len(jumps)
 
 
 def adjusted(df: pd.DataFrame) -> pd.DataFrame:

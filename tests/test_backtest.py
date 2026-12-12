@@ -303,3 +303,22 @@ def test_walk_forward_keeps_current_without_evidence() -> None:
     wf = backtest.walk_forward(panel, configs)
     assert not wf["recommend_change"]
     assert wf["recommended"] == backtest.CURRENT._asdict()
+
+
+def test_repair_unit_jumps_restores_missed_split_adjustment() -> None:
+    """分割の調整漏れで 2 日だけ 1/10 になった区間と、古い年だけ 10 倍の区間を最新の単位に揃える。"""
+    df = _bars(30, seed=4)
+    df.iloc[:5, :5] *= 10  # 古い区間が調整されていない
+    df.iloc[20:22, :5] /= 10  # 分割の当日と翌日だけ二重に調整された
+    fixed, n = backtest.repair_unit_jumps(df)
+    assert n == 3  # 古い区間の終わり・二重調整の始まりと終わり
+    ratio = fixed["close"] / fixed["close"].shift(1)
+    assert ratio.dropna().between(0.8, 1.25).all()
+    assert fixed["close"].iloc[-1] == df["close"].iloc[-1]
+
+
+def test_repair_unit_jumps_leaves_clean_bars_untouched() -> None:
+    df = _bars(30, seed=4)
+    fixed, n = backtest.repair_unit_jumps(df)
+    assert n == 0
+    pd.testing.assert_frame_equal(fixed, df)
