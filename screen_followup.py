@@ -164,7 +164,11 @@ def main() -> None:
     observations: list[Observation] = []
     failures = []
     for ticker, market in members:
-        df = fetch_ohlcv(ticker, market=market, interval="1d", limit=args.bars)
+        try:
+            df = fetch_ohlcv(ticker, market=market, interval="1d", limit=args.bars)
+        except Exception as exc:  # 1 銘柄の失敗で検証全体を止めない (screen.py と同じ扱い)
+            failures.append(f"{ticker} ({str(exc)[:100]})")
+            continue
         if df.empty:
             failures.append(ticker)
             continue
