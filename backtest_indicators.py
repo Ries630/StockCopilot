@@ -594,7 +594,13 @@ def event_mean(
 
 
 def placebo_test(
-    panel: pd.DataFrame, col: str, stat, period: str, runs: int = PLACEBO_RUNS, seed: int = bt.SEED
+    panel: pd.DataFrame,
+    col: str,
+    stat,
+    period: str,
+    runs: int = PLACEBO_RUNS,
+    seed: int = bt.SEED,
+    count=None,
 ) -> dict:
     """統計を、続き方を保った偽の信号の分布と比べる。
 
@@ -605,17 +611,27 @@ def placebo_test(
     Args:
         stat: ``stat(panel, col)`` が数値を返す関数 (``q_spread_mean`` など)。
         period: 偽の信号で銘柄の対応を固定する長さ (``PERIODS``)。
+        count: 二値条件の件数を返す関数 ``count(panel, col)``。与えると、偽の信号の件数と
+            本物の件数の比で標準偏差を直す (平均の標準偏差は件数の平方根に反比例する)。
+            通過銘柄の母集団では、本物の条件は通過と結び付いて立つ割合が変わるが、他の銘柄から
+            借りた偽の信号は全体の割合で立つので、件数がずれる。
 
     Returns:
-        estimate / placebo_mean / placebo_sd / z / p / lo / hi / mde。
+        estimate / placebo_mean / placebo_sd / z / p / lo / hi / mde と、件数の比 (count_ratio)。
     """
     rng = np.random.default_rng(seed)
     est = stat(panel, col)
-    null = np.array(
-        [stat(panel.assign(**{col: shuffled(panel, col, rng, period)}), col) for _ in range(runs)]
-    )
+    null, counts = [], []
+    for _ in range(runs):
+        fake = panel.assign(**{col: shuffled(panel, col, rng, period)})
+        null.append(stat(fake, col))
+        if count is not None:
+            counts.append(count(fake, col))
+    null = np.array(null)
     null = null[np.isfinite(null)]
     mu, sd = float(null.mean()), float(null.std(ddof=1))
+    ratio = float(np.mean(counts)) / count(panel, col) if count is not None else 1.0
+    sd *= float(np.sqrt(ratio))
     z = (est - mu) / sd if sd > 0 else float("nan")
     p = float(2 * (1 - NormalDist().cdf(abs(z)))) if np.isfinite(z) else float("nan")
     return {
@@ -627,6 +643,7 @@ def placebo_test(
         "lo": est - 1.96 * sd,
         "hi": est + 1.96 * sd,
         "mde": 2.8 * sd,
+        "count_ratio": ratio,
     }
 
 
@@ -884,7 +901,8 @@ def detectable(
 ) -> dict:
     """二値条件の件数と、偽の信号の分布から出した検出できる最小の効果量。本物のリターンは見ない。
 
-    偽の信号は開発期間の全行で入れ替えてから母集団 (``mask``) に絞る (``measure`` と同じ)。
+    偽の信号は開発期間の全行で入れ替えてから母集団 (``mask``) に絞り、件数の比で標準偏差を
+    直す (``measure`` と同じ)。
     """
     df = dev.assign(_flag=flag.fillna(False).astype(float))
     rng = np.random.default_rng(bt.SEED)
@@ -892,13 +910,19 @@ def detectable(
     def stat(d: pd.DataFrame) -> float:
         return event_mean(d[mask], "_flag")
 
-    null = np.array(
-        [stat(df.assign(_flag=shuffled(df, "_flag", rng, period))) for _ in range(runs)]
-    )
+    def count(d: pd.DataFrame) -> int:
+        return int((mask & (d["_flag"] > 0.5) & d["r10"].notna()).sum())
+
+    null, counts = [], []
+    for _ in range(runs):
+        fake = df.assign(_flag=shuffled(df, "_flag", rng, period))
+        null.append(stat(fake))
+        counts.append(count(fake))
     ev = df[mask & (df["_flag"] > 0.5)]
     bd = {d: i for i, d in enumerate(np.sort(dev["date"].unique()))}
     n_ep = bt.episodes(ev["date"].map(bd), ev["symbol"]) if len(ev) else 0
-    sd = float(np.nanstd(null, ddof=1))
+    # 偽の信号と本物の件数の比で標準偏差を直す (placebo_test と同じ)
+    sd = float(np.nanstd(null, ddof=1)) * float(np.sqrt(np.mean(counts) / max(count(df), 1)))
     return {
         "events": int(len(ev)),
         "episodes": int(n_ep),
@@ -1090,6 +1114,9 @@ def measure(repo: Path, panel: pd.DataFrame, conditions: dict, min_effect: float
             ) -> float:
                 return event_mean(d[m.loc[d.index]], c, ret, ctrl)
 
+            def count(d: pd.DataFrame, c: str, m=mask) -> int:
+                return int((m & (d[c] > 0.5) & d["r10"].notna()).sum())
+
             ev = df[flag & mask]
             bd = {d: i for i, d in enumerate(np.sort(dev["date"].unique()))}
             results[f"{pop_name}/{name}"] = {
@@ -1098,9 +1125,9 @@ def measure(repo: Path, panel: pd.DataFrame, conditions: dict, min_effect: float
                 "period": period,
                 "events": int(len(ev)),
                 "episodes": int(bt.episodes(ev["date"].map(bd), ev["symbol"])) if len(ev) else 0,
-                "primary": placebo_test(df, "_f", stat, period),
+                "primary": placebo_test(df, "_f", stat, period, count=count),
                 "factor_removed": placebo_test(
-                    df, "_f", lambda d, c: stat(d, c, "r10_res", None), period
+                    df, "_f", lambda d, c: stat(d, c, "r10_res", None), period, count=count
                 ),
                 "horizons": {h: stat(df, "_f", f"r{h}", f"c{h}") for h in bt.HORIZONS},
                 "cost": float(cost[flag & mask].mean()) if len(ev) else None,
