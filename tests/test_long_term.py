@@ -324,16 +324,19 @@ def test_ex_rights_note_reads_drop_as_normal() -> None:
 
 
 def test_held_slot_sums_quantity_across_accounts_and_suffixes() -> None:
-    """口座別の行を合算し、``.T`` 付きや小文字のティッカーも同じ銘柄として照合する。"""
+    """口座別の行を合算し、``.T`` 付き・小文字・空白付きのティッカーも同じ銘柄として照合する。"""
     rows = [
         {"ticker": "9999", "quantity": 40},
-        {"ticker": "9999.T", "quantity": 20},
+        {"ticker": "9999.t", "quantity": 20},
         {"ticker": "1111", "quantity": 10},
+        {"ticker": " abcd ", "quantity": 3},
     ]
-    held = long_term.HeldSlot.of([_parse_one(ticker="9999")], rows)
+    held = long_term.HeldSlot.of([_parse_one(ticker="9999"), _parse_one(ticker="ABCD")], rows)
 
     note = held.note("9999.T", TODAY)
 
     assert note is not None and note.quantity == 60
+    us_note = held.note("abcd", TODAY)
+    assert us_note is not None and us_note.quantity == 3
     assert held.note("1111", TODAY) is None
     assert long_term.HeldSlot().note("9999", TODAY) is None

@@ -110,7 +110,7 @@ def _parse_one(entry: object) -> LongTermStock:
     ticker = entry.get("ticker")
     if not isinstance(ticker, str) or not ticker.strip():
         raise ValueError("ticker が無い")
-    ticker = ticker_key(ticker.strip())
+    ticker = ticker_key(ticker)
     shares = entry.get("shares")
     # bool は int の部分型なので、True を 1 株と読まないよう先に除く
     if isinstance(shares, bool) or not isinstance(shares, int) or shares <= 0:

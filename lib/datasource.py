@@ -45,17 +45,17 @@ def detect_market(ticker: str) -> str:
     Returns:
         "jp" または "us"。
     """
-    t = ticker_key(ticker.strip())
+    t = ticker_key(ticker)
     return "jp" if len(t) == 4 and t[0].isdigit() else "us"
 
 
 def ticker_key(ticker: str) -> str:
-    """ティッカーを照合用の形にする。大文字にし、日本株の ``.T`` を外す。
+    """ティッカーを照合用の形にする。前後の空白を除いて大文字にし、日本株の ``.T`` を外す。
 
     yfinance に渡す形 (``normalize_ticker``) とは逆向きで、設定や保有の行どうしを
     同じ銘柄として突き合わせるときに使う。
     """
-    return str(ticker).upper().removesuffix(".T")
+    return str(ticker).strip().upper().removesuffix(".T")
 
 
 def normalize_ticker(ticker: str, market: str) -> str:
