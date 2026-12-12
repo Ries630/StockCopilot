@@ -365,6 +365,13 @@ def test_episodes_count_business_days_of_each_market() -> None:
     assert out["episodes"] == 1
 
 
+def test_alert_days_are_not_recommended_when_gaps_are_indistinct() -> None:
+    """決算ギャップが平常日と区別できなければ、捕捉率が足りても警告日数を推奨しない。"""
+    per_days = {3: {"capture": 0.5}, 7: {"capture": 0.9}, 10: {"capture": 0.95}}
+    assert backtest.recommended_alert_days(per_days, distinct=True) == 7
+    assert backtest.recommended_alert_days(per_days, distinct=False) is None
+
+
 def test_h4_gap_distribution_ignores_bars_outside_period(tmp_path: Path) -> None:
     """ギャップの分布は評価期間の足だけで作り、期間より後の足に左右されない。"""
     df = _bars(200, seed=5, start="2025-01-01")

@@ -745,6 +745,16 @@ def gap_distribution(earn: pd.Series, normal: pd.Series) -> dict:
     }
 
 
+def recommended_alert_days(per_days: dict, distinct: bool) -> int | None:
+    """捕捉率が MIN_CAPTURE 以上になる最小の警告日数。
+
+    決算ギャップが平常日の分布と区別できなければ、日数を変える根拠にしないので None を返す
+    (事前登録の H4)。
+    """
+    ok = [d for d, v in per_days.items() if (v["capture"] or 0) >= MIN_CAPTURE]
+    return min(ok) if ok and distinct else None
+
+
 def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) -> dict:
     """決算ギャップの大きさと、警告日数ごとの捕捉率・警告率。
 
@@ -788,10 +798,7 @@ def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) 
             "warn_rate": float(w.mean()) if len(w) else None,
         }
     out["by_alert_days"] = per_days
-    ok = [
-        d for d, v in per_days.items() if v["capture"] is not None and v["capture"] >= MIN_CAPTURE
-    ]
-    out["recommended_days"] = min(ok) if ok else None
+    out["recommended_days"] = recommended_alert_days(per_days, out["gap_distinct_from_normal"])
     return out
 
 
