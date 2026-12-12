@@ -33,22 +33,22 @@ def _random_walk(bars: int = 80, seed: int = 0) -> pd.DataFrame:
 def test_judgement_at_t_ignores_bars_after_t() -> None:
     """t より後の足を削っても、t を起点にした判定は変わらない。"""
     df = _random_walk()
-    full = [o.passed for o in screen_followup.observe(df, "us", 0.5, 0.1)]
+    full = [o.passed for o in screen_followup.observe(df, "TEST", "us", 0.5, 0.1)]
     assert any(full) and not all(full)  # 通過と非通過の両方が出る閾値で確かめる
     for t in range(screen.BARS_FOR_JUDGE - 1, len(df)):
-        truncated = list(screen_followup.observe(df.iloc[: t + 1], "us", 0.5, 0.1))
+        truncated = list(screen_followup.observe(df.iloc[: t + 1], "TEST", "us", 0.5, 0.1))
         assert truncated[-1].passed == full[t + 1 - screen.BARS_FOR_JUDGE]
 
 
 def test_observe_judges_like_screen() -> None:
     """各起点の判定は、直近 BARS_FOR_JUDGE 本を screen.judge にかけた結果と一致する。"""
     df = _random_walk()
-    observed = list(screen_followup.observe(df, "us", 0.5, 0.1))
+    observed = list(screen_followup.observe(df, "TEST", "us", 0.5, 0.1))
     for i, obs in enumerate(observed):
         t = screen.BARS_FOR_JUDGE - 1 + i
         outcome = screen.judge(
             df.iloc[t + 1 - screen.BARS_FOR_JUDGE : t + 1],
-            "",
+            "TEST",
             "us",
             apply_floor=True,
             min_move_in_atr=0.5,
@@ -60,7 +60,7 @@ def test_observe_judges_like_screen() -> None:
 def test_forward_returns_use_close_after_horizon() -> None:
     """リターンは起点の終値から h 営業日後の終値まで。足が足りない先は持たない。"""
     df = _random_walk()
-    observed = list(screen_followup.observe(df, "us", 0.5, 0.1))
+    observed = list(screen_followup.observe(df, "TEST", "us", 0.5, 0.1))
     first_t = screen.BARS_FOR_JUDGE - 1
     closes = df["close"].to_numpy()
     assert observed[0].returns[5] == pytest.approx(closes[first_t + 5] / closes[first_t] - 1)
@@ -71,8 +71,8 @@ def test_forward_returns_use_close_after_horizon() -> None:
 def test_threshold_arguments_change_pass_count() -> None:
     """閾値を上げると通過は減り、ベースラインの件数は変わらない。"""
     df = _random_walk()
-    loose = screen_followup.compare(list(screen_followup.observe(df, "us", 0.5, 0.1)))
-    strict = screen_followup.compare(list(screen_followup.observe(df, "us", 99.0, 99.0)))
+    loose = screen_followup.compare(list(screen_followup.observe(df, "TEST", "us", 0.5, 0.1)))
+    strict = screen_followup.compare(list(screen_followup.observe(df, "TEST", "us", 99.0, 99.0)))
     assert strict[5]["passed"]["count"] == 0 < loose[5]["passed"]["count"]
     assert strict[5]["baseline"]["count"] == loose[5]["baseline"]["count"]
 
@@ -80,7 +80,7 @@ def test_threshold_arguments_change_pass_count() -> None:
 def test_illiquid_days_are_baseline_but_not_passed() -> None:
     """流動性フロア未満の日は通過しないが、ベースラインには入る。"""
     df = _random_walk().assign(volume=1.0)
-    result = screen_followup.compare(list(screen_followup.observe(df, "us", 0.0, 0.0)))
+    result = screen_followup.compare(list(screen_followup.observe(df, "TEST", "us", 0.0, 0.0)))
     assert result[5]["passed"]["count"] == 0
     assert result[5]["baseline"]["count"] > 0
 
@@ -99,3 +99,16 @@ def test_summarize_reports_mean_median_win_rate_and_count() -> None:
         "win_rate": None,
         "count": 0,
     }
+
+
+def test_observation_keeps_ticker_and_bar_date() -> None:
+    """観測は銘柄と起点日を持ち、詳細表示には通過した観測だけが並ぶ。"""
+    df = _random_walk()
+    observed = list(screen_followup.observe(df, "TEST", "us", 0.5, 0.1))
+    first_t = screen.BARS_FOR_JUDGE - 1
+    assert observed[0].ticker == "TEST"
+    assert observed[0].date == df.index[first_t].date().isoformat()
+    rows = screen_followup.format_details(observed)
+    assert len(rows) - 1 == sum(o.passed for o in observed)
+    passed_dates = [o.date for o in observed if o.passed]
+    assert all(row.split()[1] == d for row, d in zip(rows[1:], passed_dates, strict=True))
