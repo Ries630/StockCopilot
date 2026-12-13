@@ -497,6 +497,7 @@ def test_block_interval_widens_when_returns_overlap() -> None:
 
 
 def test_block_interval_of_constant_is_the_constant() -> None:
+    """値がすべて同じなら、移動ブロックの区間もその値 1 点になり、p 値は 0 になる。"""
     ci = backtest.interval([0.01] * 30, list(range(30)), block=10)
     assert (ci["mean"], ci["lo"], ci["hi"], ci["p"]) == pytest.approx((0.01, 0.01, 0.01, 0.0))
 
@@ -556,12 +557,14 @@ def test_bootstrap_ci_is_unchanged_by_the_block_option() -> None:
 
 
 def test_p_value_is_two_sided_share_beyond_zero() -> None:
+    """0 以下と 0 以上の割合の小さいほうの 2 倍を、1 を上限にして返す。"""
     assert backtest.p_value(np.array([0.1, 0.2, 0.3, 0.4])) == 0.0
     assert backtest.p_value(np.array([-0.1, 0.1, 0.2, 0.3])) == pytest.approx(0.5)
     assert backtest.p_value(np.array([-0.1, 0.1])) == 1.0
 
 
 def _ci(lo: float, hi: float, lo_block: float | None, hi_block: float | None) -> dict:
+    """``interval_verdict()`` が読む、従来と移動ブロックの区間の上下限だけを持つ dict。"""
     return {"lo": lo, "hi": hi, "lo_block": lo_block, "hi_block": hi_block}
 
 
@@ -751,6 +754,7 @@ def test_h1_breaks_down_primary_horizon_by_year_and_regime() -> None:
 
 
 def test_label_breakdown_groups_verdicts_by_regime() -> None:
+    """判断ラベルごとの行数・平均・下落の割合を、地合いごとと年ごとに並べる。"""
     rows = _label_rows("買い", 3, 0.02) + _label_rows("見送り", 2, -0.01)
     df = pd.DataFrame(rows).assign(regime=["above", "above", "below", "below", "below"])
     out = backtest.label_breakdown(df)
