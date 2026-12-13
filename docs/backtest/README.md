@@ -21,10 +21,11 @@
 `run` は開発期間より後のデータを見ないので、閾値の推奨はホールドアウトと運用期間を見る前に決まる。
 `holdout` は評価済みの記録 (`out/holdout.json`) があると止まる。`--again` を付けると再評価し、評価した回数を記録に残す。
 
-`checks` は事前登録の「区間の点検と多重比較」のうち、開発期間で済む点検を行う。偽の信号 200 通りで、
-従来の区間と移動ブロックの区間それぞれの偽陽性率を出す。8% を超えた取り方は、`run` と `forward` の
-合否の判定に使わない。あわせて、開発期間の H1 を両方の区間で出し直し、年ごと・地合いごとに分けて並べる。
-`run` と `forward` の H1 とウォークフォワードは、使える区間すべてでの合格を要する。
+`checks` は、事前登録の[区間の点検と多重比較](preregistration.md#区間の点検と多重比較2026-12-13-追加)のうち、
+開発期間で済む点検を行う。偽の信号で従来の区間と移動ブロックの区間それぞれの偽陽性率を出し、
+開発期間の H1 を両方の区間で出し直して、年ごと・地合いごとに分けて並べる。
+`run`・`holdout`・`forward` は、較正で使えると分かった区間の取り方を `out/checks.json` から読み、
+無ければ先に `checks` を実行する。
 
 ## analyze の指標の検証 (backtest_indicators.py)
 
@@ -57,9 +58,8 @@ uv run backtest.py fetch   --repo ~/Repositories/StockCopilot
 uv run backtest.py forward --repo ~/Repositories/StockCopilot
 ```
 
-`out/checks.json` が無ければ、`forward` は先に `checks` を実行する。合否は、事前登録の 5 検定
-(H1、H2、H3 の売却・部分利確・積増し) に Holm 補正をかけた `multiple_comparison` で見る。
-`passed` が true になるのは、補正前の結論が合格で、補正後の p 値が 0.05 未満の検定だけである。
+合否は `forward.json` の `multiple_comparison` で見る。事前登録の 5 検定に Holm 補正をかけた結果で、
+`passed` は補正前の結論と補正後の p 値の両方が事前登録の基準を満たした検定だけが true になる。
 
 独立エピソードが 30 件に届かない項目は「判断保留」と出る。届くまでは規則を変える根拠にしない。
 

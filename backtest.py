@@ -530,11 +530,26 @@ def objective_by_date(events: pd.DataFrame, h: int = PRIMARY_H) -> pd.Series:
 INTERVALS = ("date", "block")
 """起点日を単位に抽出する区間の取り方 (事前登録「区間の点検と多重比較」)。
 
-``date`` は起点日を 1 日ずつ復元抽出する従来の区間、``block`` は起点日を日付順に並べて
-評価期間と同じ長さの連続したブロックで引く移動ブロックの区間。"""
+``date`` は起点日を 1 日ずつ復元抽出する従来の区間、``block`` は営業日を日付順に並べて
+評価期間と同じ営業日数の連続したブロックで引く移動ブロックの区間。"""
 
 SUFFIX = {"date": "", "block": "_block"}
 """区間の取り方ごとの、結果の dict のキーの接尾辞 (従来の区間は接尾辞なし)。"""
+
+MIN_BLOCKS = 2
+"""移動ブロックの区間を出すのに要るブロックの数。期間がブロック長の 2 倍に満たないと、
+どう引いても標本がほぼ元の並びと同じになり、区間がつぶれるので出さない (判断保留にする)。"""
+
+
+def business_positions(dates) -> np.ndarray:
+    """日付を、最初の日から数えた平日の番号にする (移動ブロックの位置)。
+
+    米国株の実行日は確定足の翌日なので土曜になりうる。土曜と日曜は翌週の月曜と同じ番号になり、
+    金曜の米国株と月曜の日本株は隣り合う同じ実行の扱いになる。祝日は番号を持つが、
+    その日の値は空になる。
+    """
+    days = pd.to_datetime(pd.Series(np.asarray(dates))).to_numpy().astype("datetime64[D]")
+    return np.busday_count(days.min(), days)
 
 
 def interval(
@@ -549,27 +564,29 @@ def interval(
 
     Args:
         values: 値。
-        clusters: 値ごとのクラスタ (日付や銘柄)。``block`` が 2 以上なら並べ替えられる値にする。
-        block: 1 ならクラスタを 1 つずつ引く。2 以上ならクラスタを昇順に並べ、連続した
-            ``block`` 個を 1 ブロックとして始点を復元抽出する (移動ブロックブートストラップ)。
+        clusters: 値ごとのクラスタ。``block`` が 1 なら日付や銘柄、2 以上なら営業日の番号
+            (``business_positions()``) にする。
+        block: 1 ならクラスタを 1 つずつ引く。2 以上なら移動ブロックで引く (``_boot_means``)。
         n_boot: 復元抽出の回数。
         seed: 乱数の種。``rng`` を渡したときは使わない。
         rng: 乱数生成器。較正のように 1 本の乱数列で何度も引くときに渡す。
 
     Returns:
         mean・lo・hi・p・n (値の件数)・clusters (クラスタ数)。値が無ければ mean 以外も None。
+        移動ブロックで期間が足りなければ lo・hi・p だけ None。
     """
     df = _clustered(values, clusters)
     if df.empty:
         return {"mean": None, "lo": None, "hi": None, "p": None, "n": 0, "clusters": 0}
     rng = rng or np.random.default_rng(seed)
     means = _boot_means(df, rng, n_boot, block)
-    lo, hi = np.percentile(means, [2.5, 97.5])
+    means = None if means is None else means[~np.isnan(means)]
+    lo, hi = np.percentile(means, [2.5, 97.5]) if means is not None and len(means) else (None,) * 2
     return {
         "mean": float(df["v"].mean()),
-        "lo": float(lo),
-        "hi": float(hi),
-        "p": p_value(means),
+        "lo": None if lo is None else float(lo),
+        "hi": None if hi is None else float(hi),
+        "p": None if lo is None else p_value(means),
         "n": len(df),
         "clusters": int(df["c"].nunique()),
     }
@@ -592,7 +609,8 @@ def two_intervals(values, dates, h: int) -> dict:
         mean・lo・hi・p・n・dates と、移動ブロックの lo_block・hi_block・p_block。
     """
     ci = interval(values, dates)
-    mb = interval(values, dates, block=h)
+    dates = np.asarray(dates)
+    mb = interval(values, business_positions(dates) if len(dates) else dates, block=h)
     return {
         "mean": ci["mean"],
         "lo": ci["lo"],
@@ -641,31 +659,48 @@ def _clustered(values, clusters) -> pd.DataFrame:
 
 def _boot_means(
     df: pd.DataFrame, rng: np.random.Generator, n_boot: int, block: int = 1
-) -> np.ndarray:
+) -> np.ndarray | None:
     """クラスタを復元抽出して作った標本の平均を ``n_boot`` 個返す。
 
-    ``block`` が 2 以上なら、昇順に並べたクラスタの連続した ``block`` 個をブロックとし、
-    始点を復元抽出して元のクラスタ数に達するまでつなぎ、超えた分を切り捨てる
-    (事前登録の移動ブロックブートストラップ)。クラスタ数がブロック長より少なければ、
-    ブロック長をクラスタ数に縮める。
+    ``block`` が 2 以上なら、クラスタは営業日の番号 (``business_positions()``) とし、
+    最初の日から最後の日までの営業日 (値の無い日を含む) を並べて、連続した ``block`` 日を
+    ブロックにする。ブロックの始点を復元抽出し、元の日数に達するまでつなぎ、超えた分を
+    切り捨てる (事前登録の移動ブロックブートストラップ)。最後の日のあとは最初の日に続ける
+    (循環ブロック) ので、期間の端の日も他の日と同じ回数だけ引かれる。
+
+    Returns:
+        平均の配列。値の無い日だけを引いた標本は NaN。移動ブロックで期間が
+        ``MIN_BLOCKS`` 本のブロックに満たなければ None。
     """
     g = df.groupby("c")["v"].agg(["sum", "count"])
     sums, counts = g["sum"].to_numpy(), g["count"].to_numpy()
-    n = len(g)
     if block <= 1:
+        n = len(g)
         means = []
         for start in range(0, n_boot, 500):
             idx = rng.integers(0, n, size=(min(500, n_boot - start), n))
             means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
         return np.concatenate(means)
-    b = min(block, n)
-    k = -(-n // b)
-    offsets = np.arange(b)
+    pos = g.index.to_numpy().astype(int)
+    pos -= pos.min()
+    n = int(pos.max()) + 1
+    if n < MIN_BLOCKS * block:
+        return None
+    day_sums = np.bincount(pos, weights=sums, minlength=n)
+    day_counts = np.bincount(pos, weights=counts, minlength=n)
+    # 循環させるため先頭の block - 1 日を末尾に足し、累積和の差でブロックの和を取る
+    cs = np.concatenate([[0.0], np.cumsum(np.concatenate([day_sums, day_sums[: block - 1]]))])
+    cc = np.concatenate([[0.0], np.cumsum(np.concatenate([day_counts, day_counts[: block - 1]]))])
+    k = -(-n // block)
+    lengths = np.full(k, block)
+    lengths[-1] = n - (k - 1) * block
     means = []
     for start in range(0, n_boot, 500):
-        starts = rng.integers(0, n - b + 1, size=(min(500, n_boot - start), k))
-        idx = (starts[:, :, None] + offsets).reshape(len(starts), -1)[:, :n]
-        means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
+        starts = rng.integers(0, n, size=(min(500, n_boot - start), k))
+        total = (cs[starts + lengths] - cs[starts]).sum(axis=1)
+        count = (cc[starts + lengths] - cc[starts]).sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            means.append(total / count)
     return np.concatenate(means)
 
 
@@ -725,6 +760,8 @@ def interval_verdict(ci: dict, n_episodes: int, usable: Iterable[str] = INTERVAL
     if not usable:
         return "判断保留 (区間の較正で不合格)"
     bounds = [(ci[f"lo{SUFFIX[m]}"], ci[f"hi{SUFFIX[m]}"]) for m in usable]
+    if any(lo is None for lo, _ in bounds):
+        return "判断保留 (期間が移動ブロックに足りない)"
     if all(lo > 0 for lo, _ in bounds):
         return "予測力あり"
     if all(hi < 0 for _, hi in bounds):
@@ -890,6 +927,9 @@ def walk_forward(
     lows = [improvement[f"lo{SUFFIX[m]}"] for m in INTERVALS if m in set(usable)]
     significant = bool(lows) and all(lo is not None and lo > 0 for lo in lows)
     change = chosen != CURRENT and wins >= MIN_FOLD_WINS and significant
+    # 使える区間が無い (較正で両方とも不合格) ときは、推奨しないのではなく判断を保留している
+    improvement["usable"] = [m for m in INTERVALS if m in set(usable)]
+    improvement["withheld"] = not lows
     ranked = sorted(configs, key=lambda c: -np.nan_to_num(full[c], nan=-np.inf))
     return {
         "folds": folds,
@@ -991,8 +1031,9 @@ def calibrate(
     for _ in range(runs):
         values, dates = fake_events(tables, rng)
         sizes.append(len(values))
+        clusters = {"date": dates, "block": business_positions(dates) if len(dates) else dates}
         for method in INTERVALS:
-            ci = interval(values, dates, block=blocks[method], n_boot=n_boot, rng=rng)
+            ci = interval(values, clusters[method], block=blocks[method], n_boot=n_boot, rng=rng)
             if ci["lo"] is not None and (ci["lo"] > 0 or ci["hi"] < 0):
                 hits[method] += 1
     rates = {m: hits[m] / runs if runs else None for m in INTERVALS}
@@ -1691,7 +1732,7 @@ def run(repo: Path) -> dict:
     members = universe_members(repo)
     panel = build_panel(repo, members)
     dev = in_period(panel, DEV_START, DEV_END)
-    usable = usable_intervals(repo)
+    usable = usable_intervals(repo, members, panel)
     h1_dev = h1(panel, dev, CURRENT, usable)
     results = {
         "usable_intervals": usable,
@@ -1782,6 +1823,7 @@ def holdout(repo: Path, again: bool = False) -> dict:
     wf = json.loads((out_dir(repo) / "results.json").read_text())["walk_forward"]
     members = universe_members(repo)
     panel = build_panel(repo, members)
+    usable = usable_intervals(repo, members, panel)
     mask = in_period(panel, HOLDOUT_START, None)
     configs = {
         "current": CURRENT,
@@ -1800,7 +1842,7 @@ def holdout(repo: Path, again: bool = False) -> dict:
         result[name] = {
             "config": cfg._asdict(),
             "objective": {"mean": mean, "lo": lo, "hi": hi, "dates": n},
-            "h1": h1(panel, mask, cfg),
+            "h1": h1(panel, mask, cfg, usable),
         }
     result["h4"] = h4(repo, panel, members, mask)
     marker.write_text(json.dumps(result, ensure_ascii=False, indent=1, default=str))
@@ -1817,10 +1859,10 @@ def forward(repo: Path) -> dict:
     合否は事前登録の 5 検定に Holm 補正をかけて出す (``multiple_comparison``)。H1 の結論に使う
     区間の取り方は、偽の信号での較正 (``checks``) の結果に従う。較正の結果が無ければ先に作る。
     """
-    usable = usable_intervals(repo, compute=True)
-    result = ops(repo, FORWARD_START, "forward.json")
     members = universe_members(repo)
     panel = build_panel(repo, members)
+    usable = usable_intervals(repo, members, panel)
+    result = ops(repo, FORWARD_START, "forward.json")
     mask = in_period(panel, FORWARD_START, None)
     result["usable_intervals"] = usable
     result["h1"] = h1(panel, mask, CURRENT, usable)
@@ -1830,14 +1872,21 @@ def forward(repo: Path) -> dict:
     return result
 
 
-def checks(repo: Path) -> dict:
+def checks(
+    repo: Path, members: list[Member] | None = None, panel: pd.DataFrame | None = None
+) -> dict:
     """区間の点検 (事前登録「区間の点検と多重比較」) を開発期間だけで実行する。
 
     偽の信号での較正と、開発期間の H1 を従来と移動ブロックの両方の区間で出し直した結果、
     年ごと・地合いごとの分解を out/checks.json に書く。開発期間より後のデータを見ない。
+
+    Args:
+        repo: 運用中のリポジトリ。
+        members: 母集団。呼び出し側で組んであれば渡す (省くとここで組む)。
+        panel: ``build_panel()`` の戻り値。呼び出し側で作ってあれば渡す (省くとここで作る)。
     """
-    members = universe_members(repo)
-    panel = build_panel(repo, members)
+    members = members or universe_members(repo)
+    panel = build_panel(repo, members) if panel is None else panel
     dev = in_period(panel, DEV_START, DEV_END)
     calibration = calibrate(panel, dev)
     result = {
@@ -1848,18 +1897,16 @@ def checks(repo: Path) -> dict:
     return result
 
 
-def usable_intervals(repo: Path, compute: bool = False) -> list[str]:
-    """偽の信号での較正で使えると分かった区間の取り方 (out/checks.json)。
+def usable_intervals(repo: Path, members: list[Member], panel: pd.DataFrame) -> list[str]:
+    """偽の信号での較正で使えると分かった区間の取り方。
 
-    較正の結果が無ければ、``compute`` なら ``checks`` を実行して作り、そうでなければ
-    両方の取り方を使う (両方での合格を要するので、較正前でも基準を緩めない)。
+    較正の結果 (out/checks.json) があればそれを読み、無ければ ``checks`` を実行して作る。
+    較正は開発期間だけを使うので、どのコマンドから作っても同じ結果になる。
     """
     path = out_dir(repo) / "checks.json"
     if path.exists():
         return json.loads(path.read_text())["calibration"]["usable"]
-    if compute:
-        return checks(repo)["calibration"]["usable"]
-    return list(INTERVALS)
+    return checks(repo, members, panel)["calibration"]["usable"]
 
 
 def main(argv: Iterable[str] | None = None) -> None:

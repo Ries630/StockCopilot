@@ -485,10 +485,36 @@ def test_block_interval_of_constant_is_the_constant() -> None:
     assert (ci["mean"], ci["lo"], ci["hi"], ci["p"]) == pytest.approx((0.01, 0.01, 0.01, 0.0))
 
 
-def test_block_longer_than_clusters_shrinks_to_cluster_count() -> None:
-    """クラスタがブロック長より少なければ、ブロックを全クラスタの 1 本にする (毎回同じ標本)。"""
-    ci = backtest.interval([0.0, 1.0, 2.0], ["a", "b", "c"], block=10)
-    assert (ci["lo"], ci["hi"]) == pytest.approx((1.0, 1.0))
+def test_block_interval_needs_two_blocks_of_business_days() -> None:
+    """期間がブロック長の 2 倍に満たなければ、区間がつぶれるので出さない。"""
+    short = backtest.interval([0.01] * 19, list(range(19)), block=10)
+    assert short["mean"] == pytest.approx(0.01)
+    assert (short["lo"], short["hi"], short["p"]) == (None, None, None)
+    assert backtest.interval([0.01] * 20, list(range(20)), block=10)["lo"] == pytest.approx(0.01)
+
+
+def test_block_counts_business_days_not_event_days() -> None:
+    """ブロックは値のある日ではなく営業日で数え、値の無い日もブロックの長さに含める。
+
+    20 営業日のうち値は最初と最後の日だけ。値のある日で数えると 2 日しかないので区間を出せない。
+    営業日で数えれば 2 ブロック分の期間があるので区間が出る。
+    """
+    days = pd.bdate_range("2026-03-02", periods=20)
+    two = backtest.two_intervals([0.01, 0.03], [days[0], days[-1]], 10)
+    assert two["lo_block"] is not None
+    assert backtest.business_positions([days[0], days[-1]]).tolist() == [0, 19]
+
+
+def test_us_saturday_run_date_shares_position_with_next_monday() -> None:
+    """米国株の金曜の足は土曜の実行日になり、翌週月曜の日本株と同じ位置に並ぶ。"""
+    dates = pd.to_datetime(["2026-03-06", "2026-03-07", "2026-03-09"])  # 金・土・月
+    assert backtest.business_positions(dates).tolist() == [0, 1, 1]
+
+
+def test_interval_verdict_withholds_when_block_interval_is_missing() -> None:
+    ci = _ci(0.01, 0.02, None, None)
+    assert backtest.interval_verdict(ci, 30) == "判断保留 (期間が移動ブロックに足りない)"
+    assert backtest.interval_verdict(ci, 30, usable=["date"]) == "予測力あり"
 
 
 def test_bootstrap_ci_is_unchanged_by_the_block_option() -> None:
@@ -508,7 +534,7 @@ def test_p_value_is_two_sided_share_beyond_zero() -> None:
     assert backtest.p_value(np.array([-0.1, 0.1])) == 1.0
 
 
-def _ci(lo: float, hi: float, lo_block: float, hi_block: float) -> dict:
+def _ci(lo: float, hi: float, lo_block: float | None, hi_block: float | None) -> dict:
     return {"lo": lo, "hi": hi, "lo_block": lo_block, "hi_block": hi_block}
 
 
