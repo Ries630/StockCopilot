@@ -34,6 +34,8 @@ analyze.py の指標の読み方の予測力は、別の [事前登録](indicato
 | `uv run backtest_indicators.py candidates --repo …` | κ と検出できる最小の効果量 (`out/candidates.json`) |
 | `uv run backtest_indicators.py measure --repo …` | 事前登録した条件の開発期間の結果 (`out/measure.json`) |
 
+開発期間の結果 (2026-12-13) は [indicators-results.md](indicators-results.md) にある。34 件の条件に合格はなかった。
+
 ## フォワード検証
 
 2026-12-14 以降の夕方ブリーフのレポートを、事前登録と同じ基準で答え合わせする。判断の記録は
