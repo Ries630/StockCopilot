@@ -1857,7 +1857,7 @@ def forward(repo: Path) -> dict:
     運用期間の項目に加え、現行の閾値の通過条件 (H1) と決算警告の捕捉率 (H4) も同じ期間で出す。
 
     合否は事前登録の 5 検定に Holm 補正をかけて出す (``multiple_comparison``)。H1 の結論に使う
-    区間の取り方は、偽の信号での較正 (``checks``) の結果に従う。較正の結果が無ければ先に作る。
+    区間の取り方は、その場で実行し直す偽の信号での較正 (``checks``) の結果に従う。
     """
     members = universe_members(repo)
     panel = build_panel(repo, members)
@@ -1900,12 +1900,9 @@ def checks(
 def usable_intervals(repo: Path, members: list[Member], panel: pd.DataFrame) -> list[str]:
     """偽の信号での較正で使えると分かった区間の取り方。
 
-    較正の結果 (out/checks.json) があればそれを読み、無ければ ``checks`` を実行して作る。
-    較正は開発期間だけを使うので、どのコマンドから作っても同じ結果になる。
+    合否を出すたびに、今の母集団・定数・実装で ``checks`` を実行し直す (数秒で済む)。
+    前回の out/checks.json を読み回すと、母集団や区間の実装が変わっても古い較正で判定してしまう。
     """
-    path = out_dir(repo) / "checks.json"
-    if path.exists():
-        return json.loads(path.read_text())["calibration"]["usable"]
     return checks(repo, members, panel)["calibration"]["usable"]
 
 
