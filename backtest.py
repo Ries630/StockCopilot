@@ -743,6 +743,15 @@ def verdict_of(lo, hi, n_episodes: int) -> str:
     return "予測力を確認できない"
 
 
+def usable_in_order(usable: Iterable[str]) -> list[str]:
+    """使える区間の取り方を ``INTERVALS`` の順に並べる。
+
+    ``usable`` を 1 回だけ読むので、ジェネレータを渡しても取りこぼさない。
+    """
+    chosen = set(usable)
+    return [m for m in INTERVALS if m in chosen]
+
+
 def interval_verdict(ci: dict, n_episodes: int, usable: Iterable[str] = INTERVALS) -> str:
     """起点日を単位に抽出する項目の結論を、使える区間の取り方すべてで言葉にする。
 
@@ -754,7 +763,7 @@ def interval_verdict(ci: dict, n_episodes: int, usable: Iterable[str] = INTERVAL
         n_episodes: 独立エピソードの件数。
         usable: 偽の信号での較正で使えると分かった区間の取り方 (``INTERVALS`` の部分集合)。
     """
-    usable = [m for m in INTERVALS if m in set(usable)]
+    usable = usable_in_order(usable)
     if n_episodes < MIN_EPISODES or ci["lo"] is None:
         return "判断保留 (件数不足)"
     if not usable:
@@ -924,7 +933,8 @@ def walk_forward(
     chosen = max(configs, key=lambda c: (np.nan_to_num(full[c], nan=-np.inf), c == CURRENT))
     wins = sum(f["win"] for f in folds)
     improvement = two_intervals(diffs, diff_dates, PRIMARY_H)
-    lows = [improvement[f"lo{SUFFIX[m]}"] for m in INTERVALS if m in set(usable)]
+    usable = usable_in_order(usable)
+    lows = [improvement[f"lo{SUFFIX[m]}"] for m in usable]
     significant = bool(lows) and all(lo is not None and lo > 0 for lo in lows)
     change = chosen != CURRENT and wins >= MIN_FOLD_WINS and significant
     # 使える区間が無い (較正で両方とも不合格) ときは、推奨しないのではなく判断を保留している
@@ -1071,7 +1081,7 @@ def forward_tests(result: dict, usable: Iterable[str] = INTERVALS) -> dict:
     tests = []
     h1_all = result.get("h1", {}).get("all", {})
     ci = h1_all.get(f"vs_control_{h}", {})
-    ps = [ci.get(f"p{SUFFIX[m]}") for m in INTERVALS if m in set(usable)]
+    ps = [ci.get(f"p{SUFFIX[m]}") for m in usable_in_order(usable)]
     tests.append(("H1 通過条件の無作為対照比", h1_all.get("verdict"), ps))
     h2_out = result.get("h2", {})
     tests.append(

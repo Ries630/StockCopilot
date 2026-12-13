@@ -569,6 +569,13 @@ def test_interval_verdict_ignores_intervals_that_failed_calibration() -> None:
     assert verdict(ci, 30, usable=[]) == "判断保留 (区間の較正で不合格)"
 
 
+def test_interval_verdict_reads_a_generator_of_usable_intervals_whole() -> None:
+    """使える取り方をジェネレータで渡しても、2 つ目の取り方を落とさない。"""
+    ci = _ci(0.01, 0.02, -0.01, 0.03)
+    usable = (m for m in ["date", "block"])
+    assert backtest.interval_verdict(ci, 30, usable=usable) == "区間の取り方しだい"
+
+
 def test_holm_matches_hand_calculation() -> None:
     """小さい順に 5, 4, 3, 2, 1 倍し、それまでの最大値で単調にする。"""
     adjusted = backtest.holm([0.01, 0.04, 0.03, 0.5, 1.0])
