@@ -387,6 +387,8 @@ def test_json_output_is_machine_readable_and_counts_failures(
     monkeypatch.setattr(screen, "evaluate_one", fake_evaluate_one)
     monkeypatch.setattr(screen, "ensure_bar_dates", lambda bars: None)
     monkeypatch.setattr(screen, "load_previous_bars", lambda *_: {})
+    # 辞書に無い銘柄の表示名は yfinance へ取りに行くので、ネットワークに出ないよう差し替える
+    monkeypatch.setattr(screen, "display_name", lambda *_: None)
     monkeypatch.setattr(sys, "argv", ["screen.py", "--json", "--market", "jp"])
 
     screen.main()

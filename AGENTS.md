@@ -89,6 +89,9 @@ Slack 通知には `.env` が要る (`cp .env.example .env`)。未設定でも�
   `docs/backtest/preregistration.md`、手順は `docs/backtest/README.md`。
   通過条件に無作為対照を上回る予測力は確認できず、閾値は据え置いた
   → [ADR-0038](docs/adr/0038-keep-screen-thresholds-after-prediction-test.md)
+- `backtest_indicators.py` — `analyze.py` の指標の読み方の予測力の検証。本番と同じ 600 本の窓で
+  指標を作り、続き方を保った偽の信号と比べて判定する。条件と合格基準の正は
+  `docs/backtest/indicators-preregistration.md`
 - `analyze.py` — 保有/指定銘柄のテクニカル分析
 - `docs/output-contract.md` — **`screen.py` / `analyze.py` の出力の読み方の正**。
   決算注記・保有の鮮度・警告の意味はここに集約する (スキル側に写経しない)
