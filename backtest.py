@@ -44,6 +44,7 @@ from config.universe import (
 )
 from lib.datasource import MARKET_CONFIG, detect_market, drop_forming_bar, normalize_ticker
 from lib.journal import parse_executions
+from lib.market_observation import MARKETS, active_markets
 from screen import BARS_FOR_JUDGE, judge
 
 ROOT = Path(__file__).resolve().parent
@@ -499,19 +500,43 @@ def bootstrap_ci(values, clusters, n_boot: int = N_BOOT, seed: int = SEED) -> tu
     Returns:
         (平均, 下限, 上限, 件数, クラスタ数)。値が無ければ平均以外も None。
     """
-    df = pd.DataFrame({"v": np.asarray(values, float), "c": np.asarray(clusters)}).dropna()
+    df = _clustered(values, clusters)
     if df.empty:
         return (None, None, None, 0, 0)
+    means = _boot_means(df, np.random.default_rng(seed), n_boot)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return (float(df["v"].mean()), float(lo), float(hi), len(df), df["c"].nunique())
+
+
+def bootstrap_diff_ci(a, a_clusters, b, b_clusters, n_boot: int = N_BOOT, seed: int = SEED):
+    """2 群の平均の差 (a - b) の 95% 信頼区間。群ごとにクラスタを単位に復元抽出する。
+
+    Returns:
+        (差, 下限, 上限)。どちらかの群が空なら (None, None, None)。
+    """
+    da, db = _clustered(a, a_clusters), _clustered(b, b_clusters)
+    if da.empty or db.empty:
+        return (None, None, None)
+    rng = np.random.default_rng(seed)
+    diffs = _boot_means(da, rng, n_boot) - _boot_means(db, rng, n_boot)
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return (float(da["v"].mean() - db["v"].mean()), float(lo), float(hi))
+
+
+def _clustered(values, clusters) -> pd.DataFrame:
+    """値とクラスタを 1 表にし、欠けた行を落とす。"""
+    return pd.DataFrame({"v": np.asarray(values, float), "c": np.asarray(clusters)}).dropna()
+
+
+def _boot_means(df: pd.DataFrame, rng: np.random.Generator, n_boot: int) -> np.ndarray:
+    """クラスタを復元抽出して作った標本の平均を ``n_boot`` 個返す。"""
     g = df.groupby("c")["v"].agg(["sum", "count"])
     sums, counts = g["sum"].to_numpy(), g["count"].to_numpy()
-    rng = np.random.default_rng(seed)
     means = []
     for start in range(0, n_boot, 500):
         idx = rng.integers(0, len(g), size=(min(500, n_boot - start), len(g)))
         means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
-    means = np.concatenate(means)
-    lo, hi = np.percentile(means, [2.5, 97.5])
-    return (float(df["v"].mean()), float(lo), float(hi), len(df), len(g))
+    return np.concatenate(means)
 
 
 def episodes(dates: pd.Series, symbols: pd.Series, gap: int = EPISODE_GAP) -> int:
@@ -537,9 +562,15 @@ def verdict_of(lo, hi, n_episodes: int) -> str:
     return "予測力を確認できない"
 
 
-def summarize_events(ev: pd.DataFrame, bd_index: dict) -> dict:
-    """通過イベントの、評価期間ごとの無作為対照比・指数比の超過リターンと信頼区間。"""
-    n_ep = episodes(ev["date"].map(bd_index[0]), ev["symbol"]) if len(ev) else 0
+def summarize_events(ev: pd.DataFrame, bd: dict) -> dict:
+    """通過イベントの、評価期間ごとの無作為対照比・指数比の超過リターンと信頼区間。
+
+    Args:
+        ev: 通過イベント (パネルの行)。
+        bd: ``business_day_index()`` の戻り値。独立エピソードの間隔に使う。
+    """
+    days = [bd[m][d] for m, d in zip(ev["market"], ev["date"], strict=True)]
+    n_ep = episodes(pd.Series(days, index=ev.index), ev["symbol"]) if len(ev) else 0
     out = {"events": len(ev), "episodes": n_ep}
     for h in HORIZONS:
         for key, base in (("vs_control", f"c{h}"), ("vs_index", f"b{h}")):
@@ -553,10 +584,16 @@ def summarize_events(ev: pd.DataFrame, bd_index: dict) -> dict:
     return out
 
 
-def business_day_index(panel: pd.DataFrame) -> tuple:
-    """日付 → 営業日番号 (全銘柄の和集合で数える)。エピソードの間隔に使う。"""
-    days = np.sort(panel["date"].unique())
-    return ({d: i for i, d in enumerate(days)},)
+def business_day_index(panel: pd.DataFrame) -> dict[str, dict]:
+    """市場 → (日付 → 営業日番号)。エピソードの間隔と H4 の t+10 の判定に使う。
+
+    営業日はその市場の銘柄に足がある日で数える。片方の市場だけが休場の日を、
+    休場した市場の営業日に数えないため。
+    """
+    return {
+        market: {pd.Timestamp(d): i for i, d in enumerate(np.sort(g.unique()))}
+        for market, g in panel.groupby("market")["date"]
+    }
 
 
 def in_period(panel: pd.DataFrame, start: dt.date, end: dt.date | None) -> pd.Series:
@@ -723,47 +760,80 @@ def warned(event_day: dt.date, announce_days: list[dt.date], days: int) -> bool:
     return any(abs((a - event_day).days) <= days for a in announce_days)
 
 
-def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) -> dict:
-    """決算ギャップの大きさと、警告日数ごとの捕捉率・警告率。"""
-    ee = earnings_events(repo, members)
-    out: dict = {"symbols_with_earnings": int(ee["symbol"].nunique()) if len(ee) else 0}
-    if ee.empty:
-        return out
-    bd = business_day_index(panel)[0]
-    gaps_all = []
-    for sym in panel["symbol"].unique():
-        raw = load_bars(repo, sym)
-        bars = adjusted(raw)
-        f = features(bars)
-        gap = ((bars["open"] / bars["close"].shift(1) - 1) * 100 / f["atr_pct"].shift(1)).abs()
-        react = set(ee.loc[ee["symbol"] == sym, "reaction"])
-        gaps_all.append(pd.DataFrame({"gap": gap, "earn": gap.index.isin(list(react))}))
-    gaps = pd.concat(gaps_all).dropna()
-    earn, normal = gaps.loc[gaps["earn"], "gap"], gaps.loc[~gaps["earn"], "gap"]
-    out["gap_median_earnings"] = float(earn.median())
-    out["gap_median_normal"] = float(normal.median())
-    out["gap_share_over_1atr"] = {
-        "earnings": float((earn > 1).mean()),
-        "normal": float((normal > 1).mean()),
-    }
+def gap_distribution(earn: pd.Series, normal: pd.Series) -> dict:
+    """決算の反応日と平常日のギャップの絶対値を比べる。どちらかが空なら値は None。
+
+    Returns:
+        中央値・1 ATR 超の割合・中央値の差の 95% 信頼区間と、分布が区別できるか
+        (差の信頼区間の下限が 0 を超えるか)。
+    """
+    if earn.empty or normal.empty:
+        return {
+            "gap_median_earnings": None,
+            "gap_median_normal": None,
+            "gap_share_over_1atr": None,
+            "gap_median_diff_ci": None,
+            "gap_distinct_from_normal": False,
+        }
     rng = np.random.default_rng(SEED)
     diffs = [
         np.median(rng.choice(earn.to_numpy(), len(earn)))
         - np.median(rng.choice(normal.to_numpy(), len(normal)))
         for _ in range(1000)
     ]
-    out["gap_median_diff_ci"] = [
-        float(np.percentile(diffs, 2.5)),
-        float(np.percentile(diffs, 97.5)),
-    ]
+    lo, hi = np.percentile(diffs, [2.5, 97.5])
+    return {
+        "gap_median_earnings": float(earn.median()),
+        "gap_median_normal": float(normal.median()),
+        "gap_share_over_1atr": {
+            "earnings": float((earn > 1).mean()),
+            "normal": float((normal > 1).mean()),
+        },
+        "gap_median_diff_ci": [float(lo), float(hi)],
+        "gap_distinct_from_normal": bool(lo > 0),
+    }
+
+
+def recommended_alert_days(per_days: dict, distinct: bool) -> int | None:
+    """捕捉率が MIN_CAPTURE 以上になる最小の警告日数。
+
+    決算ギャップが平常日の分布と区別できなければ、日数を変える根拠にしないので None を返す
+    (事前登録の H4)。
+    """
+    ok = [d for d, v in per_days.items() if (v["capture"] or 0) >= MIN_CAPTURE]
+    return min(ok) if ok and distinct else None
+
+
+def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) -> dict:
+    """決算ギャップの大きさと、警告日数ごとの捕捉率・警告率。
+
+    ギャップの分布も捕捉率も、``mask`` の期間に起点日がある足だけで出す。
+    """
+    ee = earnings_events(repo, members)
+    out: dict = {"symbols_with_earnings": int(ee["symbol"].nunique()) if len(ee) else 0}
+    if ee.empty:
+        return out
+    bd = business_day_index(panel)
+    gaps_all = []
+    for sym, period in panel.loc[mask].groupby("symbol")["date"]:
+        bars = adjusted(load_bars(repo, sym))
+        f = features(bars)
+        gap = ((bars["open"] / bars["close"].shift(1) - 1) * 100 / f["atr_pct"].shift(1)).abs()
+        gap = gap[gap.index.isin(period)]
+        react = set(ee.loc[ee["symbol"] == sym, "reaction"])
+        gaps_all.append(pd.DataFrame({"gap": gap, "earn": gap.index.isin(list(react))}))
+    gaps = pd.concat(gaps_all).dropna() if gaps_all else pd.DataFrame({"gap": [], "earn": []})
+    is_earn = gaps["earn"].astype(bool)
+    out.update(gap_distribution(gaps.loc[is_earn, "gap"], gaps.loc[~is_earn, "gap"]))
     ev = panel[mask & passes(panel, CURRENT)]
     announce = {s: [a.date() for a in g["announce"]] for s, g in ee.groupby("symbol")}
     react = {s: list(g["reaction"]) for s, g in ee.groupby("symbol")}
     covered = ev[ev["symbol"].isin(announce)]
     hits = []
     for _, row in covered.iterrows():
-        t = bd[row["date"]]
-        hits.append(any(0 < bd.get(r, -99) - t <= PRIMARY_H for r in react[row["symbol"]]))
+        days = bd[row["market"]]
+        t = days[row["date"]]
+        hits.append(any(0 < days.get(r, -99) - t <= PRIMARY_H for r in react[row["symbol"]]))
     covered = covered.assign(hit=hits)
     out["events_covered"] = len(covered)
     out["events_with_earnings_in_horizon"] = int(covered["hit"].sum())
@@ -777,12 +847,7 @@ def h4(repo: Path, panel: pd.DataFrame, members: list[Member], mask: pd.Series) 
             "warn_rate": float(w.mean()) if len(w) else None,
         }
     out["by_alert_days"] = per_days
-    ok = [
-        d for d, v in per_days.items() if v["capture"] is not None and v["capture"] >= MIN_CAPTURE
-    ]
-    out["recommended_days"] = min(ok) if ok else None
-    distinct = out["gap_median_diff_ci"][0] > 0
-    out["gap_distinct_from_normal"] = bool(distinct)
+    out["recommended_days"] = recommended_alert_days(per_days, out["gap_distinct_from_normal"])
     return out
 
 
@@ -803,7 +868,8 @@ def replay_screen(repo: Path, report: dict, members: list[Member]) -> list[dict]
     """レポートの生成時刻に時計を戻し、screen.py の judge() で母集団全体を判定し直す。
 
     形成中の足は ``drop_forming_bar(now=生成時刻)`` で落とす。保有はその日のレポートに
-    載った保有を除外する。上限 (MAX_CANDIDATES) をかける前の全候補を返す。
+    載った保有を除外する。上限 (MAX_CANDIDATES) をかける前の全候補を返す。上限は
+    ``screen.select_candidates()`` と同じく、確定足が更新された市場の候補だけにかける。
 
     Returns:
         候補ごとの dict。``selected`` は上限内か、``bar_date`` は判定に使った確定足の日。
@@ -845,10 +911,22 @@ def replay_screen(repo: Path, report: dict, members: list[Member]) -> list[dict]
                 "change_pct": c["change_pct"],
             }
         )
+    markets = report_markets(report)
     rows.sort(key=lambda r: -r["score"])
-    for i, r in enumerate(rows):
-        r["selected"] = i < MAX_CANDIDATES
+    for r in rows:
+        r["selected"] = False
+    for r in [r for r in rows if r["market"] in markets][:MAX_CANDIDATES]:
+        r["selected"] = True
     return rows
+
+
+def report_markets(report: dict) -> set[str]:
+    """レポートが候補を選んだ市場 (確定足が更新された市場)。
+
+    ``bar_status`` の無いレポートは、全市場から選んでいたので全市場を返す。
+    """
+    status = report.get("bar_status")
+    return active_markets(status) if status else set(MARKETS)
 
 
 def replay_period(repo: Path, reports: list[dict], members: list[Member]) -> dict:
@@ -856,15 +934,13 @@ def replay_period(repo: Path, reports: list[dict], members: list[Member]) -> dic
     replayed, matched, report_only, replay_only, compared = [], 0, 0, 0, 0
     for report in reports:
         rows = replay_screen(repo, report, members)
-        updated = {
-            m for m, s in report.get("bar_status", {}).items() if s.get("status") == "updated"
-        }
+        markets = report_markets(report)
         verdicts = {c["ticker"]: c.get("verdict") for c in report.get("candidates", [])}
         for r in rows:
             r["verdict"] = verdicts.get(r["ticker"])
         replayed += rows
-        got = {r["ticker"] for r in rows if r["selected"] and r["market"] in updated}
-        want = {c["ticker"] for c in report.get("candidates", []) if c["market"] in updated}
+        got = {r["ticker"] for r in rows if r["selected"]}
+        want = {c["ticker"] for c in report.get("candidates", []) if c["market"] in markets}
         matched += len(got & want)
         report_only += len(want - got)
         replay_only += len(got - want)
@@ -936,7 +1012,11 @@ def streaks(df: pd.DataFrame) -> pd.Series:
 
 
 def h2(df: pd.DataFrame) -> dict:
-    """候補の判断ラベル別の先のリターン。「買い」と「見送り」の差を出す。"""
+    """候補の判断ラベル別の先のリターンと、「買い」と「見送り」の t+10 の差。
+
+    差の信頼区間は、ラベル別の値と同じく銘柄を単位に群ごとに復元抽出する。結論は
+    事前登録の H2 の基準 (両群とも独立エピソード 30 件以上、差の下限が 0 超) で出す。
+    """
     out = {}
     if df.empty:
         return out
@@ -947,12 +1027,13 @@ def h2(df: pd.DataFrame) -> dict:
             row[f"vs_index_{h}"] = bootstrap_ci(g[f"r{h}"] - g[f"b{h}"], g["ticker"])[:3]
         out[label] = row
     buy, skip = df[df["verdict"] == "買い"], df[df["verdict"] == "見送り"]
-    n = min(buy["episode"].nunique(), skip["episode"].nunique())
-    out["verdict"] = (
-        "判断保留 (件数不足)"
-        if n < MIN_EPISODES
-        else "差を計算できる件数がある (信頼区間は表を見る)"
+    h = PRIMARY_H
+    diff, lo, hi = bootstrap_diff_ci(
+        buy[f"r{h}"] - buy[f"b{h}"], buy["ticker"], skip[f"r{h}"] - skip[f"b{h}"], skip["ticker"]
     )
+    out[f"buy_minus_skip_{h}"] = {"mean": diff, "lo": lo, "hi": hi}
+    n = min(buy["episode"].nunique(), skip["episode"].nunique())
+    out["verdict"] = verdict_of(lo, hi, n)
     return out
 
 
