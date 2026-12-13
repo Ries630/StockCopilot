@@ -191,22 +191,41 @@ def weekly_asof(weekly_ind: pd.DataFrame, dates: pd.DatetimeIndex) -> pd.DataFra
     return weekly_ind.reindex(weeks).set_index(dates)
 
 
-def load_weekly(repo: Path, symbol: str) -> pd.DataFrame:
+UNIT_JUMP = 1.5
+"""週足と日足の週末の終値の比がこれを超えて離れた週を、単位の飛び (分割の調整漏れ) とみなす。
+配当落ちの週の調整の違いは数 % なので、これより十分小さい。"""
+
+
+def load_weekly(repo: Path, symbol: str, daily: pd.DataFrame | None = None) -> pd.DataFrame:
     """analyze.py と同じ取り方の yfinance 週足を読む。無ければ空。
 
     日足から作り直さないのは、配当落ちの週の調整が本番と違うため (yfinance は週全体を 1 つの
-    係数で調整する)。米国の一部の銘柄は週の日付が前の土曜で付くので、月曜に寄せる。
-    分割の調整漏れ (単位の飛び) は日足と同じ規則で直す。
+    係数で調整する)。米国の一部の銘柄は週の日付が前の土曜で付くので、週末の日付は次の月曜に
+    寄せ、同じ週の行が 2 つになったら後の行を残す。
+
+    Args:
+        daily: 調整済みの日足 (``bt.adjusted``)。与えると、週足の終値が同じ週の日足の最後の
+            終値から ``UNIT_JUMP`` 倍以上離れた週を、日足に合わせて直す。yfinance の週足には
+            分割の調整漏れが混ざる。日足用の ``repair_unit_jumps`` は週の値動きの大きさを
+            分割と取り違えるので使わない。
     """
     path = bt.cache_dir(repo, LONG_CACHE) / "weekly" / f"{symbol}.csv"
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_csv(path, index_col="date", parse_dates=["date"]).dropna(subset=["close"])
-    df.index = df.index + pd.to_timedelta(np.where(df.index.day_of_week == 5, 2, 0), unit="D")
-    df.index = df.index - pd.to_timedelta(df.index.day_of_week, unit="D")
-    df["adj_close"] = df["close"]
-    df = bt.repair_unit_jumps(df)[0]
-    return df[["open", "high", "low", "close", "volume"]]
+    dow = df.index.day_of_week
+    df.index = df.index + pd.to_timedelta(np.where(dow >= 5, 7 - dow, -dow), unit="D")
+    cols = ["open", "high", "low", "close", "volume"]
+    df = df[~df.index.duplicated(keep="last")][cols].astype(float)
+    if daily is not None and not daily.empty:
+        week = daily.index - pd.to_timedelta(daily.index.day_of_week, unit="D")
+        ref = daily["close"].groupby(week).last().reindex(df.index)
+        ratio = ref / df["close"]
+        jump = ((ratio > UNIT_JUMP) | (ratio < 1 / UNIT_JUMP)).fillna(False)
+        for c in ("open", "high", "low", "close"):
+            df.loc[jump, c] = df.loc[jump, c] * ratio[jump]
+        df.loc[jump, "volume"] = df.loc[jump, "volume"] / ratio[jump]
+    return df
 
 
 def readings(ind: pd.DataFrame, volume: pd.Series, ema200_min: int) -> pd.DataFrame:
@@ -286,10 +305,12 @@ def symbol_panel(repo: Path, symbol: str) -> pd.DataFrame:
         売ったリターン。スクリーナーの特徴量 (``move_atr`` ほか、backtest.features) も持つ。
     """
     raw = bt.load_bars(repo, symbol, LONG_CACHE)
-    weekly = load_weekly(repo, symbol)
-    if raw.empty or weekly.empty:
+    if raw.empty:
         return pd.DataFrame()
     daily = bt.adjusted(raw)
+    weekly = load_weekly(repo, symbol, daily)
+    if weekly.empty:
+        return pd.DataFrame()
     d = readings(indicator_frame(daily), daily["volume"], EMA200_MIN_BARS["d"]).add_prefix("d_")
     w = readings(indicator_frame(weekly), weekly["volume"], EMA200_MIN_BARS["w"])
     w = weekly_asof(w, daily.index).add_prefix("w_")
@@ -630,7 +651,7 @@ def placebo_test(
     null = np.array(null)
     null = null[np.isfinite(null)]
     mu, sd = float(null.mean()), float(null.std(ddof=1))
-    ratio = float(np.mean(counts)) / count(panel, col) if count is not None else 1.0
+    ratio = float(np.mean(counts)) / max(count(panel, col), 1) if count is not None else 1.0
     sd *= float(np.sqrt(ratio))
     z = (est - mu) / sd if sd > 0 else float("nan")
     p = float(2 * (1 - NormalDist().cdf(abs(z)))) if np.isfinite(z) else float("nan")
@@ -717,8 +738,13 @@ def calibrate(
         df = bt.add_controls(df.drop(columns=[f"c{x}" for x in bt.HORIZONS]), seed=seed + r)
         d = event_excess(df, df["top"], h)
         m = float(d["s"].sum() / d["w"].sum())
+        mu = null.mean()
         rec.append(
-            {"mean": m, "covered": abs(m - delta * 0.8) <= 1.96 * sd, "detected": m > 1.96 * sd}
+            {
+                "mean": m,
+                "covered": abs(m - mu - delta * 0.8) <= 1.96 * sd,
+                "detected": m - mu > 1.96 * sd,
+            }
         )
     rec = pd.DataFrame(rec)
     out["recovery"] = {
@@ -746,6 +772,7 @@ def llm_axes(panel: pd.DataFrame) -> pd.DataFrame:
     """
 
     def lab(good: pd.Series, bad: pd.Series, known: pd.Series) -> pd.Series:
+        """good / bad の条件から 3 区分の評価を作る (どちらでもなければ warn、欠けは欠け)。"""
         out = np.where(good, "good", np.where(bad, "bad", "warn"))
         return pd.Series(out, index=panel.index).where(known)
 
@@ -908,9 +935,11 @@ def detectable(
     rng = np.random.default_rng(bt.SEED)
 
     def stat(d: pd.DataFrame) -> float:
+        """母集団の中の、条件が立った行の無作為対照比の超過リターン。"""
         return event_mean(d[mask], "_flag")
 
     def count(d: pd.DataFrame) -> int:
+        """母集団で条件が立ち、リターンを持つ行の数。"""
         return int((mask & (d["_flag"] > 0.5) & d["r10"].notna()).sum())
 
     null, counts = [], []
@@ -1112,10 +1141,12 @@ def measure(repo: Path, panel: pd.DataFrame, conditions: dict, min_effect: float
             def stat(
                 d: pd.DataFrame, c: str, ret: str = "r10", ctrl: str | None = "c10", m=mask
             ) -> float:
+                """母集団 (``m``) の中の、条件が立った行の超過リターン。"""
                 return event_mean(d[m.loc[d.index]], c, ret, ctrl)
 
-            def count(d: pd.DataFrame, c: str, m=mask) -> int:
-                return int((m & (d[c] > 0.5) & d["r10"].notna()).sum())
+            def count(d: pd.DataFrame, c: str, m=mask, ret: str = "r10") -> int:
+                """母集団で条件が立ち、統計に入るリターンを持つ行の数。"""
+                return int((m & (d[c] > 0.5) & d[ret].notna()).sum())
 
             ev = df[flag & mask]
             bd = {d: i for i, d in enumerate(np.sort(dev["date"].unique()))}
@@ -1127,7 +1158,11 @@ def measure(repo: Path, panel: pd.DataFrame, conditions: dict, min_effect: float
                 "episodes": int(bt.episodes(ev["date"].map(bd), ev["symbol"])) if len(ev) else 0,
                 "primary": placebo_test(df, "_f", stat, period, count=count),
                 "factor_removed": placebo_test(
-                    df, "_f", lambda d, c: stat(d, c, "r10_res", None), period, count=count
+                    df,
+                    "_f",
+                    lambda d, c: stat(d, c, "r10_res", None),
+                    period,
+                    count=lambda d, c: count(d, c, ret="r10_res"),
                 ),
                 "horizons": {h: stat(df, "_f", f"r{h}", f"c{h}") for h in bt.HORIZONS},
                 "cost": float(cost[flag & mask].mean()) if len(ev) else None,
@@ -1208,10 +1243,12 @@ def parity(repo: Path, n_per_symbol: int = 12, seed: int = bt.SEED) -> dict:
     rows = []
     for m in panel_members(repo):
         raw = bt.load_bars(repo, m.symbol, LONG_CACHE)
-        weekly = load_weekly(repo, m.symbol)
-        if len(raw) < 60 or len(weekly) < 60:
+        if len(raw) < 60:
             continue
         daily = bt.adjusted(raw)
+        weekly = load_weekly(repo, m.symbol, daily)
+        if len(weekly) < 60:
+            continue
         days = daily.index[29:]
         pick = pd.DatetimeIndex(np.sort(rng.choice(days, min(n_per_symbol, len(days)), False)))
         rows += parity_rows(daily, indicator_frame(daily), pick, "1d")
@@ -1221,12 +1258,16 @@ def parity(repo: Path, n_per_symbol: int = 12, seed: int = bt.SEED) -> dict:
     df = pd.DataFrame(rows)
     cols = [*SCALE_FREE, "obv_change"]
     out = {"tolerance": f"生の値の差 <= {ROUNDING} + 1e-9 × |本番の値|"}
+    if df.empty:
+        return out
+    if "flip_close_ema200" not in df:
+        df["flip_close_ema200"] = False
     for frame, g in df.groupby("frame"):
-        diffs = g[cols].astype(float)
+        diffs = g[[c for c in cols if c in g]].astype(float)
         out[frame] = {
             "pairs": len(g),
             "within_rounding": int(g["rounding_ok"].sum()),
-            "max_scaled_diff": {k: float(v) for k, v in diffs.max().items()},
+            "max_scaled_diff": {k: float(v) for k, v in diffs.max().items() if k in g},
             "close_ema200_flips": int(g["flip_close_ema200"].fillna(False).sum()),
         }
     return out
@@ -1244,6 +1285,7 @@ def write_out(repo: Path, name: str, result: dict) -> None:
 
 
 def main(argv: Iterable[str] | None = None) -> None:
+    """コマンドを実行し、結果を ``data/backtest-long/out/{コマンド}.json`` に書く。"""
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("command", choices=["fetch", "parity", "calibrate", "candidates", "measure"])
     p.add_argument(

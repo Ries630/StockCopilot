@@ -149,6 +149,23 @@ def test_load_weekly_moves_saturday_labels_to_monday(tmp_path: Path) -> None:
     assert list(got.index) == [pd.Timestamp("2026-11-30"), pd.Timestamp("2026-12-07")]
 
 
+def test_load_weekly_fixes_unit_jumps_against_daily_but_keeps_real_moves(tmp_path: Path) -> None:
+    """日足と桁がずれた週だけを日足に合わせ、週足の実際の 2 倍の値動きは分割とみなさない。"""
+    daily = _bars(60, start="2026-01-05")
+    daily.loc[daily.index >= "2026-02-02", ["open", "high", "low", "close"]] *= 2.1
+    weekly = bi.weekly_from_daily(daily[OHLCV])[OHLCV]
+    weekly.loc[weekly.index < "2026-01-19", ["open", "high", "low", "close"]] *= 10
+    root = tmp_path / "data" / bi.LONG_CACHE / "weekly"
+    root.mkdir(parents=True)
+    out = weekly.copy()
+    out.index = out.index.date
+    out.index.name = "date"
+    out.to_csv(root / "X.csv")
+    got = bi.load_weekly(tmp_path, "X", daily)
+    want = bi.weekly_from_daily(daily[OHLCV])["close"]
+    assert np.allclose(got["close"], want.loc[got.index])
+
+
 def test_daily_shuffle_permutes_within_each_day_and_market() -> None:
     """日ごとの入れ替えは、同じ (日, 市場) の値の集まりを保ったまま並びだけを変える。"""
     rng = np.random.default_rng(0)
