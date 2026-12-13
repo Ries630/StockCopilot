@@ -493,6 +493,17 @@ def test_block_interval_needs_two_blocks_of_business_days() -> None:
     assert backtest.interval([0.01] * 20, list(range(20)), block=10)["lo"] == pytest.approx(0.01)
 
 
+def test_block_never_joins_last_day_to_first() -> None:
+    """ブロックは期間に収まる連続した日だけで作り、最後の日と最初の日を 1 本につながない。
+
+    20 日のうち最初と最後の日だけが 1 で、ほかは 0。10 日のブロックにはどちらか 1 日しか入らないので、
+    2 本で引いた標本の平均は 2/20 を超えない。最後と最初をつなぐと 1 本に 2 日入り、4/20 まで出る。
+    """
+    values = [1.0] + [0.0] * 18 + [1.0]
+    ci = backtest.interval(values, list(range(20)), block=10)
+    assert ci["hi"] <= 2 / 20 + 1e-12
+
+
 def test_block_counts_business_days_not_event_days() -> None:
     """ブロックは値のある日ではなく営業日で数え、値の無い日もブロックの長さに含める。
 

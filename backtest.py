@@ -664,9 +664,9 @@ def _boot_means(
 
     ``block`` が 2 以上なら、クラスタは営業日の番号 (``business_positions()``) とし、
     最初の日から最後の日までの営業日 (値の無い日を含む) を並べて、連続した ``block`` 日を
-    ブロックにする。ブロックの始点を復元抽出し、元の日数に達するまでつなぎ、超えた分を
-    切り捨てる (事前登録の移動ブロックブートストラップ)。最後の日のあとは最初の日に続ける
-    (循環ブロック) ので、期間の端の日も他の日と同じ回数だけ引かれる。
+    ブロックにする。ブロックの始点を、ブロックが期間に収まる位置から復元抽出し、元の日数に
+    達するまでつなぎ、超えた分を切り捨てる (事前登録の移動ブロックブートストラップ)。
+    最後の日と最初の日をつないだブロックは作らない (実在しない並びになるため)。
 
     Returns:
         平均の配列。値の無い日だけを引いた標本は NaN。移動ブロックで期間が
@@ -688,15 +688,15 @@ def _boot_means(
         return None
     day_sums = np.bincount(pos, weights=sums, minlength=n)
     day_counts = np.bincount(pos, weights=counts, minlength=n)
-    # 循環させるため先頭の block - 1 日を末尾に足し、累積和の差でブロックの和を取る
-    cs = np.concatenate([[0.0], np.cumsum(np.concatenate([day_sums, day_sums[: block - 1]]))])
-    cc = np.concatenate([[0.0], np.cumsum(np.concatenate([day_counts, day_counts[: block - 1]]))])
+    # 累積和の差でブロックの和を取る
+    cs = np.concatenate([[0.0], np.cumsum(day_sums)])
+    cc = np.concatenate([[0.0], np.cumsum(day_counts)])
     k = -(-n // block)
     lengths = np.full(k, block)
     lengths[-1] = n - (k - 1) * block
     means = []
     for start in range(0, n_boot, 500):
-        starts = rng.integers(0, n, size=(min(500, n_boot - start), k))
+        starts = rng.integers(0, n - block + 1, size=(min(500, n_boot - start), k))
         total = (cs[starts + lengths] - cs[starts]).sum(axis=1)
         count = (cc[starts + lengths] - cc[starts]).sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
