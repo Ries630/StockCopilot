@@ -300,10 +300,9 @@ def test_holdout_refuses_second_evaluation(tmp_path: Path) -> None:
         backtest.holdout(tmp_path)
 
 
-def test_walk_forward_keeps_current_without_evidence() -> None:
-    """どの組も現行と同じ成績なら、変更を推奨しない (現状維持を優先する)。"""
-    days = pd.bdate_range("2015-01-05", "2025-10-31", freq="20B")
-    panel = pd.DataFrame(
+def _flat_panel(days) -> pd.DataFrame:
+    """どの日も通過し、無作為対照と同じリターンになる 1 市場のパネル (改善幅が 0 になる)。"""
+    return pd.DataFrame(
         {
             "date": days,
             "run_date": days,
@@ -317,10 +316,27 @@ def test_walk_forward_keeps_current_without_evidence() -> None:
             "c10": 0.01,
         }
     )
+
+
+def test_walk_forward_keeps_current_without_evidence() -> None:
+    """どの組も現行と同じ成績なら、変更を推奨しない (現状維持を優先する)。"""
+    panel = _flat_panel(pd.bdate_range("2015-01-05", "2025-10-31", freq="20B"))
     configs = [backtest.CURRENT, backtest.Config(2.0, 0.5, 3, 1.0)]
     wf = backtest.walk_forward(panel, configs)
     assert not wf["recommend_change"]
     assert wf["recommended"] == backtest.CURRENT._asdict()
+
+
+def test_walk_forward_withholds_when_block_interval_is_missing() -> None:
+    """検証年の日数が移動ブロック 2 本に満たなければ、改善幅は「推奨しない」ではなく判断保留にする。"""
+    train = pd.bdate_range("2015-01-05", periods=5, freq="20B")
+    test = pd.bdate_range("2019-01-02", periods=5)
+    panel = _flat_panel(train.append(test))
+    configs = [backtest.CURRENT, backtest.Config(2.0, 0.5, 3, 1.0)]
+    improvement = backtest.walk_forward(panel, configs)["oos_improvement"]
+    assert improvement["lo"] is not None
+    assert improvement["lo_block"] is None
+    assert improvement["withheld"]
 
 
 def test_repair_unit_jumps_restores_missed_split_adjustment() -> None:

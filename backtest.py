@@ -937,9 +937,10 @@ def walk_forward(
     lows = [improvement[f"lo{SUFFIX[m]}"] for m in usable]
     significant = bool(lows) and all(lo is not None and lo > 0 for lo in lows)
     change = chosen != CURRENT and wins >= MIN_FOLD_WINS and significant
-    # 使える区間が無い (較正で両方とも不合格) ときは、推奨しないのではなく判断を保留している
-    improvement["usable"] = [m for m in INTERVALS if m in set(usable)]
-    improvement["withheld"] = not lows
+    # 使える区間が無い (較正で両方とも不合格) ときと、期間が移動ブロックに足りず区間を出せない
+    # ときは、推奨しないのではなく判断を保留している (interval_verdict() と同じ扱い)
+    improvement["usable"] = usable
+    improvement["withheld"] = not lows or any(lo is None for lo in lows)
     ranked = sorted(configs, key=lambda c: -np.nan_to_num(full[c], nan=-np.inf))
     return {
         "folds": folds,
