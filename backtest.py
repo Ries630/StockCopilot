@@ -13,6 +13,7 @@
 使い方:
     uv run backtest.py fetch --repo ~/Repositories/StockCopilot   # 日足と決算日をキャッシュへ
     uv run backtest.py run --repo ~/Repositories/StockCopilot     # 検証一式 (ホールドアウトは除く)
+    uv run backtest.py checks --repo ~/Repositories/StockCopilot  # 区間の較正と分解 (開発期間だけ)
     uv run backtest.py holdout --repo ~/Repositories/StockCopilot # ホールドアウトを1回だけ評価
     uv run backtest.py forward --repo ~/Repositories/StockCopilot # 2026-12-14 以降の答え合わせ
 """
@@ -300,6 +301,16 @@ EMA_WINDOWS = (200, 400, 600, 800)
 EMA_REFERENCE_MIN_BARS = 1500
 MAX_EMA_FLIP = 0.005
 
+# 「区間の点検と多重比較」(2026-12-13 追加) の値
+CALIBRATION_RUNS = 200
+CALIBRATION_SEED = 20261213
+CALIBRATION_BOOT = 1000
+MAX_FALSE_POSITIVE = 0.08
+"""偽の信号での偽陽性率がこれを超えた区間の取り方は、合格の判定に使わない。"""
+REGIME_EMA = 200
+"""地合いの分解に使う、指数の終値と比べる EMA の期間。"""
+HOLM_ALPHA = 0.05
+
 
 class Config(NamedTuple):
     """スクリーナーの閾値の組。``floor_mult`` は流動性フロアの現行比。"""
@@ -416,6 +427,7 @@ def build_panel(repo: Path, members: list[Member], price=None) -> pd.DataFrame:
     for market, sym in BENCHMARKS.items():
         raw = load_bars(repo, sym)
         bench[market] = forward_returns(adjusted(raw)) if not raw.empty else pd.DataFrame()
+    regime = index_regime(repo)
     frames = []
     for m in members:
         raw = load_bars(repo, m.symbol)
@@ -426,6 +438,7 @@ def build_panel(repo: Path, members: list[Member], price=None) -> pd.DataFrame:
         b = bench[m.market]
         for h in HORIZONS:
             f[f"b{h}"] = b[f"r{h}"].reindex(f.index) if not b.empty else float("nan")
+        f["regime"] = regime[m.market].reindex(f.index)
         f["symbol"], f["ticker"], f["market"], f["layer"] = m.symbol, m.ticker, m.market, m.layer
         f["date"] = f.index
         frames.append(f.reset_index(drop=True))
@@ -433,6 +446,27 @@ def build_panel(repo: Path, members: list[Member], price=None) -> pd.DataFrame:
     us = panel["market"] == "us"
     panel["run_date"] = panel["date"] + pd.to_timedelta(us.astype(int), unit="D")
     return add_controls(panel)
+
+
+def index_regime(repo: Path) -> dict[str, pd.Series]:
+    """市場ごとの地合い (日付 → ``above`` / ``below``)。年ごと・地合いごとの分解に使う。
+
+    その市場の指数 (``BENCHMARKS``) の調整後終値が EMA200 の上なら ``above``、以下なら ``below``。
+    EMA は古い足から順に積み上げるので、その日の値はその日までの足だけで決まる。足が
+    200 本に満たない日は EMA が定まっていないので値を持たない (分解から外す)。
+    """
+    out = {}
+    for market, sym in BENCHMARKS.items():
+        raw = load_bars(repo, sym)
+        if raw.empty:
+            out[market] = pd.Series(dtype=object)
+            continue
+        close = adjusted(raw)["close"]
+        ema = close.ewm(span=REGIME_EMA, adjust=False).mean()
+        regime = pd.Series(np.where(close > ema, "above", "below"), index=close.index, dtype=object)
+        regime.iloc[: REGIME_EMA - 1] = None
+        out[market] = regime
+    return out
 
 
 def add_controls(panel: pd.DataFrame, seed: int = SEED) -> pd.DataFrame:
@@ -493,6 +527,53 @@ def objective_by_date(events: pd.DataFrame, h: int = PRIMARY_H) -> pd.Series:
 
 # --- 統計 -------------------------------------------------------------------------
 
+INTERVALS = ("date", "block")
+"""起点日を単位に抽出する区間の取り方 (事前登録「区間の点検と多重比較」)。
+
+``date`` は起点日を 1 日ずつ復元抽出する従来の区間、``block`` は起点日を日付順に並べて
+評価期間と同じ長さの連続したブロックで引く移動ブロックの区間。"""
+
+SUFFIX = {"date": "", "block": "_block"}
+"""区間の取り方ごとの、結果の dict のキーの接尾辞 (従来の区間は接尾辞なし)。"""
+
+
+def interval(
+    values,
+    clusters,
+    block: int = 1,
+    n_boot: int = N_BOOT,
+    seed: int = SEED,
+    rng: np.random.Generator | None = None,
+) -> dict:
+    """クラスタを単位に復元抽出した平均の 95% 信頼区間と両側 p 値。
+
+    Args:
+        values: 値。
+        clusters: 値ごとのクラスタ (日付や銘柄)。``block`` が 2 以上なら並べ替えられる値にする。
+        block: 1 ならクラスタを 1 つずつ引く。2 以上ならクラスタを昇順に並べ、連続した
+            ``block`` 個を 1 ブロックとして始点を復元抽出する (移動ブロックブートストラップ)。
+        n_boot: 復元抽出の回数。
+        seed: 乱数の種。``rng`` を渡したときは使わない。
+        rng: 乱数生成器。較正のように 1 本の乱数列で何度も引くときに渡す。
+
+    Returns:
+        mean・lo・hi・p・n (値の件数)・clusters (クラスタ数)。値が無ければ mean 以外も None。
+    """
+    df = _clustered(values, clusters)
+    if df.empty:
+        return {"mean": None, "lo": None, "hi": None, "p": None, "n": 0, "clusters": 0}
+    rng = rng or np.random.default_rng(seed)
+    means = _boot_means(df, rng, n_boot, block)
+    lo, hi = np.percentile(means, [2.5, 97.5])
+    return {
+        "mean": float(df["v"].mean()),
+        "lo": float(lo),
+        "hi": float(hi),
+        "p": p_value(means),
+        "n": len(df),
+        "clusters": int(df["c"].nunique()),
+    }
+
 
 def bootstrap_ci(values, clusters, n_boot: int = N_BOOT, seed: int = SEED) -> tuple:
     """クラスタ (日付や銘柄) を単位に復元抽出した平均の 95% 信頼区間。
@@ -500,27 +581,57 @@ def bootstrap_ci(values, clusters, n_boot: int = N_BOOT, seed: int = SEED) -> tu
     Returns:
         (平均, 下限, 上限, 件数, クラスタ数)。値が無ければ平均以外も None。
     """
-    df = _clustered(values, clusters)
-    if df.empty:
-        return (None, None, None, 0, 0)
-    means = _boot_means(df, np.random.default_rng(seed), n_boot)
-    lo, hi = np.percentile(means, [2.5, 97.5])
-    return (float(df["v"].mean()), float(lo), float(hi), len(df), df["c"].nunique())
+    ci = interval(values, clusters, n_boot=n_boot, seed=seed)
+    return (ci["mean"], ci["lo"], ci["hi"], ci["n"], ci["clusters"])
 
 
-def bootstrap_diff_ci(a, a_clusters, b, b_clusters, n_boot: int = N_BOOT, seed: int = SEED):
-    """2 群の平均の差 (a - b) の 95% 信頼区間。群ごとにクラスタを単位に復元抽出する。
+def two_intervals(values, dates, h: int) -> dict:
+    """起点日を単位にした、従来の区間と移動ブロックの区間 (ブロック長 = 評価期間 ``h``)。
 
     Returns:
-        (差, 下限, 上限)。どちらかの群が空なら (None, None, None)。
+        mean・lo・hi・p・n・dates と、移動ブロックの lo_block・hi_block・p_block。
+    """
+    ci = interval(values, dates)
+    mb = interval(values, dates, block=h)
+    return {
+        "mean": ci["mean"],
+        "lo": ci["lo"],
+        "hi": ci["hi"],
+        "p": ci["p"],
+        "n": ci["n"],
+        "dates": ci["clusters"],
+        "lo_block": mb["lo"],
+        "hi_block": mb["hi"],
+        "p_block": mb["p"],
+    }
+
+
+def diff_interval(a, a_clusters, b, b_clusters, n_boot: int = N_BOOT, seed: int = SEED) -> dict:
+    """2 群の平均の差 (a - b) の 95% 信頼区間と両側 p 値。群ごとにクラスタを単位に復元抽出する。
+
+    Returns:
+        mean・lo・hi・p。どちらかの群が空なら値は None。
     """
     da, db = _clustered(a, a_clusters), _clustered(b, b_clusters)
     if da.empty or db.empty:
-        return (None, None, None)
+        return {"mean": None, "lo": None, "hi": None, "p": None}
     rng = np.random.default_rng(seed)
     diffs = _boot_means(da, rng, n_boot) - _boot_means(db, rng, n_boot)
     lo, hi = np.percentile(diffs, [2.5, 97.5])
-    return (float(da["v"].mean() - db["v"].mean()), float(lo), float(hi))
+    return {
+        "mean": float(da["v"].mean() - db["v"].mean()),
+        "lo": float(lo),
+        "hi": float(hi),
+        "p": p_value(diffs),
+    }
+
+
+def p_value(dist: np.ndarray) -> float:
+    """ブートストラップの分布から出す両側 p 値 (事前登録「多重比較の補正」)。
+
+    0 以下になった割合と 0 以上になった割合の小さいほうの 2 倍。1 を超えたら 1 にする。
+    """
+    return float(min(1.0, 2 * min((dist <= 0).mean(), (dist >= 0).mean())))
 
 
 def _clustered(values, clusters) -> pd.DataFrame:
@@ -528,15 +639,50 @@ def _clustered(values, clusters) -> pd.DataFrame:
     return pd.DataFrame({"v": np.asarray(values, float), "c": np.asarray(clusters)}).dropna()
 
 
-def _boot_means(df: pd.DataFrame, rng: np.random.Generator, n_boot: int) -> np.ndarray:
-    """クラスタを復元抽出して作った標本の平均を ``n_boot`` 個返す。"""
+def _boot_means(
+    df: pd.DataFrame, rng: np.random.Generator, n_boot: int, block: int = 1
+) -> np.ndarray:
+    """クラスタを復元抽出して作った標本の平均を ``n_boot`` 個返す。
+
+    ``block`` が 2 以上なら、昇順に並べたクラスタの連続した ``block`` 個をブロックとし、
+    始点を復元抽出して元のクラスタ数に達するまでつなぎ、超えた分を切り捨てる
+    (事前登録の移動ブロックブートストラップ)。クラスタ数がブロック長より少なければ、
+    ブロック長をクラスタ数に縮める。
+    """
     g = df.groupby("c")["v"].agg(["sum", "count"])
     sums, counts = g["sum"].to_numpy(), g["count"].to_numpy()
+    n = len(g)
+    if block <= 1:
+        means = []
+        for start in range(0, n_boot, 500):
+            idx = rng.integers(0, n, size=(min(500, n_boot - start), n))
+            means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
+        return np.concatenate(means)
+    b = min(block, n)
+    k = -(-n // b)
+    offsets = np.arange(b)
     means = []
     for start in range(0, n_boot, 500):
-        idx = rng.integers(0, len(g), size=(min(500, n_boot - start), len(g)))
+        starts = rng.integers(0, n - b + 1, size=(min(500, n_boot - start), k))
+        idx = (starts[:, :, None] + offsets).reshape(len(starts), -1)[:, :n]
         means.append(sums[idx].sum(axis=1) / counts[idx].sum(axis=1))
     return np.concatenate(means)
+
+
+def holm(pvalues: list[float]) -> list[float]:
+    """Holm 補正後の p 値を、渡した順に返す。
+
+    小さい順に i 番目 (0 始まり) の p 値に (検定の数 - i) を掛け、それまでの最大値で単調にし、
+    1 を超えたら 1 にする。
+    """
+    m = len(pvalues)
+    order = np.argsort(pvalues, kind="stable")
+    adjusted = np.empty(m)
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * pvalues[i]))
+        adjusted[i] = running
+    return [float(x) for x in adjusted]
 
 
 def episodes(dates: pd.Series, symbols: pd.Series, gap: int = EPISODE_GAP) -> int:
@@ -562,25 +708,75 @@ def verdict_of(lo, hi, n_episodes: int) -> str:
     return "予測力を確認できない"
 
 
-def summarize_events(ev: pd.DataFrame, bd: dict) -> dict:
+def interval_verdict(ci: dict, n_episodes: int, usable: Iterable[str] = INTERVALS) -> str:
+    """起点日を単位に抽出する項目の結論を、使える区間の取り方すべてで言葉にする。
+
+    事前登録「区間の点検と多重比較」により、合格には使える区間すべてで基準を満たすことを要する。
+    一部の区間だけで満たしたら「区間の取り方しだい」とし、規則を変える根拠にしない。
+
+    Args:
+        ci: ``two_intervals()`` の戻り値。
+        n_episodes: 独立エピソードの件数。
+        usable: 偽の信号での較正で使えると分かった区間の取り方 (``INTERVALS`` の部分集合)。
+    """
+    usable = [m for m in INTERVALS if m in set(usable)]
+    if n_episodes < MIN_EPISODES or ci["lo"] is None:
+        return "判断保留 (件数不足)"
+    if not usable:
+        return "判断保留 (区間の較正で不合格)"
+    bounds = [(ci[f"lo{SUFFIX[m]}"], ci[f"hi{SUFFIX[m]}"]) for m in usable]
+    if all(lo > 0 for lo, _ in bounds):
+        return "予測力あり"
+    if all(hi < 0 for _, hi in bounds):
+        return "逆の予測力"
+    if any(lo > 0 or hi < 0 for lo, hi in bounds):
+        return "区間の取り方しだい"
+    return "予測力を確認できない"
+
+
+def episode_count(ev: pd.DataFrame, bd: dict) -> int:
+    """通過イベントの独立エピソードの件数 (市場ごとの営業日番号で間隔を測る)。"""
+    if not len(ev):
+        return 0
+    days = [bd[m][d] for m, d in zip(ev["market"], ev["date"], strict=True)]
+    return episodes(pd.Series(days, index=ev.index), ev["symbol"])
+
+
+def summarize_events(ev: pd.DataFrame, bd: dict, usable: Iterable[str] = INTERVALS) -> dict:
     """通過イベントの、評価期間ごとの無作為対照比・指数比の超過リターンと信頼区間。
+
+    区間は従来の区間と移動ブロックの区間 (ブロック長 = 評価期間) を並べて出す。
 
     Args:
         ev: 通過イベント (パネルの行)。
         bd: ``business_day_index()`` の戻り値。独立エピソードの間隔に使う。
+        usable: 結論に使う区間の取り方 (``interval_verdict()``)。
     """
-    days = [bd[m][d] for m, d in zip(ev["market"], ev["date"], strict=True)]
-    n_ep = episodes(pd.Series(days, index=ev.index), ev["symbol"]) if len(ev) else 0
+    n_ep = episode_count(ev, bd)
     out = {"events": len(ev), "episodes": n_ep}
     for h in HORIZONS:
         for key, base in (("vs_control", f"c{h}"), ("vs_index", f"b{h}")):
-            ex = ev[f"r{h}"] - ev[base]
-            mean, lo, hi, n, nc = bootstrap_ci(ex, ev["run_date"])
-            out[f"{key}_{h}"] = {"mean": mean, "lo": lo, "hi": hi, "n": n, "dates": nc}
+            out[f"{key}_{h}"] = two_intervals(ev[f"r{h}"] - ev[base], ev["run_date"], h)
         net = ev[f"r{h}"] - ev[f"c{h}"] - ev["market"].map(COST)
-        out[f"vs_control_net_{h}"] = bootstrap_ci(net, ev["run_date"])[:3]
-    p = out[f"vs_control_{PRIMARY_H}"]
-    out["verdict"] = verdict_of(p["lo"], p["hi"], n_ep)
+        out[f"vs_control_net_{h}"] = two_intervals(net, ev["run_date"], h)
+    out["verdict"] = interval_verdict(out[f"vs_control_{PRIMARY_H}"], n_ep, usable)
+    return out
+
+
+def breakdown(ev: pd.DataFrame, bd: dict, h: int = PRIMARY_H) -> dict:
+    """通過イベントの t+h の無作為対照比超過リターンを、起点日の年ごとと地合いごとに並べる。
+
+    記述にとどめ、合否を出さない (事前登録「年ごと・地合いごとの分解」)。地合いの分からない
+    (指数の足が 200 本に満たない) イベントは地合いの分解から外す。
+    """
+    out: dict = {"year": {}, "regime": {}}
+    if ev.empty:
+        return out
+    keys = {"year": ev["date"].dt.year, "regime": ev["regime"]}
+    for name, key in keys.items():
+        for value, g in ev.groupby(key):
+            ci = two_intervals(g[f"r{h}"] - g[f"c{h}"], g["run_date"], h)
+            out[name][str(value)] = {**ci, "events": len(g), "episodes": episode_count(g, bd)}
     return out
 
 
@@ -605,8 +801,17 @@ def in_period(panel: pd.DataFrame, start: dt.date, end: dt.date | None) -> pd.Se
 # --- H1: 機械条件 ------------------------------------------------------------------
 
 
-def h1(panel: pd.DataFrame, mask: pd.Series, cfg: Config = CURRENT) -> dict:
-    """通過イベント (上限前) の超過リターンを、全体・上方向・下方向・層別に出す。"""
+def h1(
+    panel: pd.DataFrame,
+    mask: pd.Series,
+    cfg: Config = CURRENT,
+    usable: Iterable[str] = INTERVALS,
+) -> dict:
+    """通過イベント (上限前) の超過リターンを、全体・上方向・下方向・層別に出す。
+
+    全体については t+10 の値を年ごと・地合いごとにも分けて並べる (``breakdown``)。
+    ``usable`` は結論に使う区間の取り方 (``interval_verdict()``)。
+    """
     bd = business_day_index(panel)
     ev = panel[mask & passes(panel, cfg)]
     groups = {
@@ -618,9 +823,10 @@ def h1(panel: pd.DataFrame, mask: pd.Series, cfg: Config = CURRENT) -> dict:
         "jp": ev[ev["market"] == "jp"],
         "us": ev[ev["market"] == "us"],
     }
-    out = {k: summarize_events(v, bd) for k, v in groups.items()}
+    out = {k: summarize_events(v, bd, usable) for k, v in groups.items()}
+    out["breakdown"] = breakdown(ev, bd)
     sel = select(panel[mask], cfg)
-    out["selected"] = summarize_events(sel, bd)
+    out["selected"] = summarize_events(sel, bd, usable)
     base = panel[mask & panel["valid"]]
     out["pass_rate"] = float(len(ev) / len(base)) if len(base) else None
     return out
@@ -639,11 +845,17 @@ def objective_table(panel: pd.DataFrame, configs: list[Config]) -> dict[Config, 
     return {cfg: objective_by_date(select(panel, cfg)) for cfg in configs}
 
 
-def walk_forward(panel: pd.DataFrame, configs: list[Config] | None = None) -> dict:
+def walk_forward(
+    panel: pd.DataFrame,
+    configs: list[Config] | None = None,
+    usable: Iterable[str] = INTERVALS,
+) -> dict:
     """拡張窓のウォークフォワードで、選ぶ手順そのものの検証期間成績を現行と比べる。
 
     各検証年について、それより前の開発期間で目的関数の平均が最大の組を選び、検証年で評価する。
     最後に開発期間の全体で選ばれる組を推奨候補とし、事前登録の条件で変更を推奨するかを決める。
+    改善幅の区間は従来と移動ブロックの両方で出し、``usable`` の区間すべての下限が 0 を超えることを
+    推奨の条件にする。
     """
     configs = configs or all_configs()
     dev = panel[in_period(panel, DEV_START, DEV_END)]
@@ -674,13 +886,15 @@ def walk_forward(panel: pd.DataFrame, configs: list[Config] | None = None) -> di
     full = {c: s.mean() for c, s in table.items()}
     chosen = max(configs, key=lambda c: (np.nan_to_num(full[c], nan=-np.inf), c == CURRENT))
     wins = sum(f["win"] for f in folds)
-    mean, lo, hi, n, _ = bootstrap_ci(diffs, diff_dates)
-    change = chosen != CURRENT and wins >= MIN_FOLD_WINS and lo is not None and lo > 0
+    improvement = two_intervals(diffs, diff_dates, PRIMARY_H)
+    lows = [improvement[f"lo{SUFFIX[m]}"] for m in INTERVALS if m in set(usable)]
+    significant = bool(lows) and all(lo is not None and lo > 0 for lo in lows)
+    change = chosen != CURRENT and wins >= MIN_FOLD_WINS and significant
     ranked = sorted(configs, key=lambda c: -np.nan_to_num(full[c], nan=-np.inf))
     return {
         "folds": folds,
         "fold_wins": wins,
-        "oos_improvement": {"mean": mean, "lo": lo, "hi": hi, "dates": n},
+        "oos_improvement": improvement,
         "dev_best": chosen._asdict(),
         "dev_best_objective": float(full[chosen]),
         "current_objective": float(full[CURRENT]),
@@ -689,6 +903,177 @@ def walk_forward(panel: pd.DataFrame, configs: list[Config] | None = None) -> di
         "recommend_change": bool(change),
         "recommended": (chosen if change else CURRENT)._asdict(),
     }
+
+
+# --- 偽の信号での較正 -------------------------------------------------------------------
+
+
+class CalibrationTable(NamedTuple):
+    """1 市場ぶんの、偽の信号を作るための材料。"""
+
+    excess: np.ndarray
+    """(日付, 銘柄) ごとの t+h の無作為対照比超過リターン。評価できない組は NaN。"""
+    date_pos: np.ndarray
+    """本物の通過イベントの日付の位置。"""
+    symbol_pos: np.ndarray
+    """本物の通過イベントの銘柄の位置。"""
+    run_dates: np.ndarray
+    """本物の通過イベントの実行日 (区間の抽出の単位)。"""
+
+
+def calibration_tables(
+    panel: pd.DataFrame, mask: pd.Series, h: int = PRIMARY_H
+) -> list[CalibrationTable]:
+    """開発期間の H1 の通過イベントを、市場ごとに (日付, 銘柄) の位置で持つ。
+
+    超過リターンは各行に付いた無作為対照 (``c{h}``) との差で、無作為対照はその行の銘柄を除いて
+    選んである。そのため、置き換え先の行の値をそのまま使えば「置き換え後の銘柄を除いた対照」になる。
+    """
+    ev = panel[mask & passes(panel, CURRENT)]
+    out = []
+    for market, sub in panel[mask].groupby("market"):
+        ex = (sub[f"r{h}"] - sub[f"c{h}"]).where(sub["valid"])
+        table = pd.Series(ex.to_numpy(), index=pd.MultiIndex.from_frame(sub[["date", "symbol"]]))
+        table = table.unstack("symbol")
+        e = ev[ev["market"] == market]
+        out.append(
+            CalibrationTable(
+                excess=table.to_numpy(),
+                date_pos=table.index.get_indexer(e["date"]),
+                symbol_pos=table.columns.get_indexer(e["symbol"]),
+                run_dates=e["run_date"].to_numpy(),
+            )
+        )
+    return out
+
+
+def fake_events(
+    tables: list[CalibrationTable], rng: np.random.Generator
+) -> tuple[np.ndarray, np.ndarray]:
+    """銘柄を市場ごとに一対一で置き換えた偽の通過イベントの超過リターンと実行日を返す。
+
+    同じ銘柄が繰り返し通過する並び方は残り、選ばれる銘柄だけが通過条件と無関係になる。
+    置き換え先がその日に評価できなければ (値が NaN)、そのイベントを落とす。
+    """
+    values, dates = [], []
+    for t in tables:
+        perm = rng.permutation(t.excess.shape[1])
+        v = t.excess[t.date_pos, perm[t.symbol_pos]]
+        keep = ~np.isnan(v)
+        values.append(v[keep])
+        dates.append(t.run_dates[keep])
+    if not values:
+        return np.array([]), np.array([])
+    return np.concatenate(values), np.concatenate(dates)
+
+
+def calibrate(
+    panel: pd.DataFrame,
+    mask: pd.Series,
+    runs: int = CALIBRATION_RUNS,
+    seed: int = CALIBRATION_SEED,
+    n_boot: int = CALIBRATION_BOOT,
+    h: int = PRIMARY_H,
+) -> dict:
+    """予測力のない偽の信号で、区間が 0 を外れる割合 (偽陽性率) を区間の取り方ごとに出す。
+
+    置換と区間の抽出は 1 本の乱数列 (種 ``seed``) から順に引く。偽陽性率が
+    ``MAX_FALSE_POSITIVE`` を超えた取り方は合格の判定に使わない (``usable`` から外す)。
+
+    Returns:
+        false_positive_rate (取り方ごと)・usable・runs・平均の偽イベント数。
+    """
+    tables = calibration_tables(panel, mask, h)
+    rng = np.random.default_rng(seed)
+    blocks = {"date": 1, "block": h}
+    hits = dict.fromkeys(INTERVALS, 0)
+    sizes = []
+    for _ in range(runs):
+        values, dates = fake_events(tables, rng)
+        sizes.append(len(values))
+        for method in INTERVALS:
+            ci = interval(values, dates, block=blocks[method], n_boot=n_boot, rng=rng)
+            if ci["lo"] is not None and (ci["lo"] > 0 or ci["hi"] < 0):
+                hits[method] += 1
+    rates = {m: hits[m] / runs if runs else None for m in INTERVALS}
+    return {
+        "runs": runs,
+        "horizon": h,
+        "false_positive_rate": rates,
+        "max_false_positive": MAX_FALSE_POSITIVE,
+        "usable": [m for m in INTERVALS if rates[m] is not None and rates[m] <= MAX_FALSE_POSITIVE],
+        "mean_fake_events": float(np.mean(sizes)) if sizes else 0.0,
+    }
+
+
+# --- フォワードの多重比較 --------------------------------------------------------------
+
+PASSING = {"予測力あり", "基準率より当たっている"}
+"""補正前の結論のうち、合格にあたるもの。"""
+
+H3_TESTED = ("売却", "部分利確", "積増し")
+"""フォワードで合否を出す H3 の判断ラベル (事前登録の 5 検定のうち 3 つ)。"""
+
+
+def forward_tests(result: dict, usable: Iterable[str] = INTERVALS) -> dict:
+    """フォワードの 5 検定の両側 p 値に Holm 補正をかけ、合否を出す。
+
+    起点日を単位に抽出する H1 は、``usable`` の区間の p 値のうち大きいほうを使う。
+    件数が足りず判断保留になった検定 (と、使える区間が無い H1) も数に含め、p 値を 1 とする。
+    合格は、補正前の結論が合格で、かつ補正後の p 値が ``HOLM_ALPHA`` 未満のときだけ。
+
+    Args:
+        result: ``forward()`` の途中結果 (h1・h2・h3 を持つ)。
+        usable: 偽の信号での較正で使えると分かった区間の取り方。
+    """
+    h = PRIMARY_H
+    tests = []
+    h1_all = result.get("h1", {}).get("all", {})
+    ci = h1_all.get(f"vs_control_{h}", {})
+    ps = [ci.get(f"p{SUFFIX[m]}") for m in INTERVALS if m in set(usable)]
+    tests.append(("H1 通過条件の無作為対照比", h1_all.get("verdict"), ps))
+    h2_out = result.get("h2", {})
+    tests.append(
+        (
+            "H2 買い − 見送り",
+            h2_out.get("verdict"),
+            [h2_out.get(f"buy_minus_skip_{h}", {}).get("p")],
+        )
+    )
+    calls = result.get("h3", {}).get("calls", {})
+    for label in H3_TESTED:
+        call = calls.get(label, {})
+        tests.append((f"H3 {label}の的中率 − 基準率", call.get("verdict"), [call.get("p")]))
+    rows = []
+    for name, verdict, ps in tests:
+        withheld = verdict is None or verdict.startswith("判断保留") or not ps or None in ps
+        rows.append({"test": name, "verdict": verdict, "p": 1.0 if withheld else max(ps)})
+    for row, adj in zip(rows, holm([r["p"] for r in rows]), strict=True):
+        row["p_holm"] = adj
+        row["passed"] = row["verdict"] in PASSING and adj < HOLM_ALPHA
+    return {"method": "Holm", "alpha": HOLM_ALPHA, "horizon": h, "tests": rows}
+
+
+def label_breakdown(df: pd.DataFrame, h: int = PRIMARY_H) -> dict:
+    """判断ラベルごとの t+h の指数比超過リターンを、年ごと・地合いごとに並べる (記述のみ)。
+
+    Returns:
+        year / regime → 値 → ラベル → rows・mean_excess・down_share (指数比で負けた割合)。
+    """
+    out: dict = {"year": {}, "regime": {}}
+    if df.empty:
+        return out
+    df = df.dropna(subset=[f"r{h}", f"b{h}"])
+    excess = df[f"r{h}"] - df[f"b{h}"]
+    keys = {"year": pd.to_datetime(df["bar_date"]).dt.year, "regime": df["regime"]}
+    for name, key in keys.items():
+        for (value, label), g in excess.groupby([key, df["verdict"]]):
+            out[name].setdefault(str(value), {})[label] = {
+                "rows": len(g),
+                "mean_excess": float(g.mean()),
+                "down_share": float((g < 0).mean()),
+            }
+    return out
 
 
 # --- H4: 決算 ----------------------------------------------------------------------
@@ -975,6 +1360,10 @@ def attach_forward(repo: Path, rows: list[dict], date_key: str = "bar_date") -> 
             r.append(mine[f"r{h}"].get(d, np.nan) if not mine.empty else np.nan)
             b.append(bench[f"r{h}"].get(d, np.nan) if not bench.empty else np.nan)
         df[f"r{h}"], df[f"b{h}"] = r, b
+    regime = index_regime(repo)
+    df["regime"] = [
+        regime[m].get(pd.Timestamp(d)) for m, d in zip(df["market"], df[date_key], strict=True)
+    ]
     return df
 
 
@@ -1028,12 +1417,12 @@ def h2(df: pd.DataFrame) -> dict:
         out[label] = row
     buy, skip = df[df["verdict"] == "買い"], df[df["verdict"] == "見送り"]
     h = PRIMARY_H
-    diff, lo, hi = bootstrap_diff_ci(
+    diff = diff_interval(
         buy[f"r{h}"] - buy[f"b{h}"], buy["ticker"], skip[f"r{h}"] - skip[f"b{h}"], skip["ticker"]
     )
-    out[f"buy_minus_skip_{h}"] = {"mean": diff, "lo": lo, "hi": hi}
+    out[f"buy_minus_skip_{h}"] = diff
     n = min(buy["episode"].nunique(), skip["episode"].nunique())
-    out["verdict"] = verdict_of(lo, hi, n)
+    out["verdict"] = verdict_of(diff["lo"], diff["hi"], n)
     return out
 
 
@@ -1066,12 +1455,14 @@ def h3(df: pd.DataFrame, h: int = PRIMARY_H) -> dict:
             continue
         hit = g["down"] if label in DOWN_CALLS else ~g["down"]
         base = base_down if label in DOWN_CALLS else 1 - base_down
-        mean, lo, hi, _, _ = bootstrap_ci(hit.astype(float) - base, g["ticker"])
+        ci = interval(hit.astype(float) - base, g["ticker"])
+        lo, hi = ci["lo"], ci["hi"]
         n_ep = int(g["episode"].nunique())
         call = {
             "hit_rate": float(hit.mean()),
             "base_rate": base,
             "diff_ci": [lo, hi],
+            "p": ci["p"],
             "episodes": n_ep,
             "rows": len(g),
         }
@@ -1300,15 +1691,17 @@ def run(repo: Path) -> dict:
     members = universe_members(repo)
     panel = build_panel(repo, members)
     dev = in_period(panel, DEV_START, DEV_END)
-    h1_dev = h1(panel, dev)
+    usable = usable_intervals(repo)
+    h1_dev = h1(panel, dev, CURRENT, usable)
     results = {
+        "usable_intervals": usable,
         "members": {
             "explore": sum(m.layer == "explore" for m in members),
             "watch": sum(m.layer == "watch" for m in members),
         },
         "panel_rows": len(panel),
         "h1_dev": h1_dev,
-        "walk_forward": walk_forward(panel),
+        "walk_forward": walk_forward(panel, usable=usable),
         "h4_dev": h4(repo, panel, members, dev),
         "ema200": ema_window_flips(repo, members, DEV_START, DEV_END),
         "bias": {
@@ -1330,13 +1723,17 @@ def ops(repo: Path, since: dt.date = OPS_START, name: str = "ops.json") -> dict:
     reports = load_reports(repo, since)
     last_bar = max(load_bars(repo, BENCHMARKS["jp"]).index).date()
     replay = replay_period(repo, reports, members)
+    candidates = attach_forward(repo, label_rows(reports, "candidates"))
+    holdings = attach_forward(repo, label_rows(reports, "holdings"))
     result = {
         "since": since.isoformat(),
         "reports": len(reports),
         "replay": {k: v for k, v in replay.items() if k != "rows"},
         "replay_events": summarize_events_simple(attach_forward(repo, replay["rows"])),
-        "h2": h2(attach_forward(repo, label_rows(reports, "candidates"))),
-        "h3": h3(attach_forward(repo, label_rows(reports, "holdings"))),
+        "h2": h2(candidates),
+        "h3": h3(holdings),
+        "h2_breakdown": label_breakdown(candidates),
+        "h3_breakdown": label_breakdown(holdings),
         # 運用期間の検証では、レポートより前の約定も含めて全件を並べる
         "executions": [
             e
@@ -1416,20 +1813,58 @@ def forward(repo: Path) -> dict:
     手順は運用期間の検証 (``ops``) と同じで、起点日だけが違う。先の足が揃っていない判断は
     数えず、件数が足りない項目は判断保留と出す。実行前に ``fetch`` でキャッシュを新しくする。
     運用期間の項目に加え、現行の閾値の通過条件 (H1) と決算警告の捕捉率 (H4) も同じ期間で出す。
+
+    合否は事前登録の 5 検定に Holm 補正をかけて出す (``multiple_comparison``)。H1 の結論に使う
+    区間の取り方は、偽の信号での較正 (``checks``) の結果に従う。較正の結果が無ければ先に作る。
     """
+    usable = usable_intervals(repo, compute=True)
     result = ops(repo, FORWARD_START, "forward.json")
     members = universe_members(repo)
     panel = build_panel(repo, members)
     mask = in_period(panel, FORWARD_START, None)
-    result["h1"] = h1(panel, mask, CURRENT)
+    result["usable_intervals"] = usable
+    result["h1"] = h1(panel, mask, CURRENT, usable)
     result["h4"] = h4(repo, panel, members, mask)
+    result["multiple_comparison"] = forward_tests(result, usable)
     write_result(repo, "forward.json", result)
     return result
 
 
+def checks(repo: Path) -> dict:
+    """区間の点検 (事前登録「区間の点検と多重比較」) を開発期間だけで実行する。
+
+    偽の信号での較正と、開発期間の H1 を従来と移動ブロックの両方の区間で出し直した結果、
+    年ごと・地合いごとの分解を out/checks.json に書く。開発期間より後のデータを見ない。
+    """
+    members = universe_members(repo)
+    panel = build_panel(repo, members)
+    dev = in_period(panel, DEV_START, DEV_END)
+    calibration = calibrate(panel, dev)
+    result = {
+        "calibration": calibration,
+        "h1_dev": h1(panel, dev, CURRENT, calibration["usable"]),
+    }
+    write_result(repo, "checks.json", result)
+    return result
+
+
+def usable_intervals(repo: Path, compute: bool = False) -> list[str]:
+    """偽の信号での較正で使えると分かった区間の取り方 (out/checks.json)。
+
+    較正の結果が無ければ、``compute`` なら ``checks`` を実行して作り、そうでなければ
+    両方の取り方を使う (両方での合格を要するので、較正前でも基準を緩めない)。
+    """
+    path = out_dir(repo) / "checks.json"
+    if path.exists():
+        return json.loads(path.read_text())["calibration"]["usable"]
+    if compute:
+        return checks(repo)["calibration"]["usable"]
+    return list(INTERVALS)
+
+
 def main(argv: Iterable[str] | None = None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("command", choices=["fetch", "run", "ops", "holdout", "forward"])
+    p.add_argument("command", choices=["fetch", "run", "checks", "ops", "holdout", "forward"])
     p.add_argument(
         "--repo", type=Path, default=ROOT, help="reports/ と data/ を持つ運用中のリポジトリ"
     )
@@ -1439,7 +1874,7 @@ def main(argv: Iterable[str] | None = None) -> None:
     if args.command == "fetch":
         fetch(repo)
         return
-    result = {"run": run, "ops": ops, "forward": forward}.get(args.command)
+    result = {"run": run, "checks": checks, "ops": ops, "forward": forward}.get(args.command)
     out = result(repo) if result else holdout(repo, args.again)
     print(json.dumps(out, ensure_ascii=False, indent=1, default=str)[:4000])
     print(f"... 全文は {out_dir(repo)} にある")
