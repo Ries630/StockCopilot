@@ -300,10 +300,9 @@ def test_holdout_refuses_second_evaluation(tmp_path: Path) -> None:
         backtest.holdout(tmp_path)
 
 
-def test_walk_forward_keeps_current_without_evidence() -> None:
-    """どの組も現行と同じ成績なら、変更を推奨しない (現状維持を優先する)。"""
-    days = pd.bdate_range("2015-01-05", "2025-10-31", freq="20B")
-    panel = pd.DataFrame(
+def _flat_panel(days) -> pd.DataFrame:
+    """どの日も通過し、無作為対照と同じリターンになる 1 市場のパネル (改善幅が 0 になる)。"""
+    return pd.DataFrame(
         {
             "date": days,
             "run_date": days,
@@ -317,10 +316,27 @@ def test_walk_forward_keeps_current_without_evidence() -> None:
             "c10": 0.01,
         }
     )
+
+
+def test_walk_forward_keeps_current_without_evidence() -> None:
+    """どの組も現行と同じ成績なら、変更を推奨しない (現状維持を優先する)。"""
+    panel = _flat_panel(pd.bdate_range("2015-01-05", "2025-10-31", freq="20B"))
     configs = [backtest.CURRENT, backtest.Config(2.0, 0.5, 3, 1.0)]
     wf = backtest.walk_forward(panel, configs)
     assert not wf["recommend_change"]
     assert wf["recommended"] == backtest.CURRENT._asdict()
+
+
+def test_walk_forward_withholds_when_block_interval_is_missing() -> None:
+    """検証年の日数が移動ブロック 2 本に満たなければ、改善幅は「推奨しない」ではなく判断保留にする。"""
+    train = pd.bdate_range("2015-01-05", periods=5, freq="20B")
+    test = pd.bdate_range("2019-01-02", periods=5)
+    panel = _flat_panel(train.append(test))
+    configs = [backtest.CURRENT, backtest.Config(2.0, 0.5, 3, 1.0)]
+    improvement = backtest.walk_forward(panel, configs)["oos_improvement"]
+    assert improvement["lo"] is not None
+    assert improvement["lo_block"] is None
+    assert improvement["withheld"]
 
 
 def test_repair_unit_jumps_restores_missed_split_adjustment() -> None:
@@ -459,3 +475,289 @@ def test_h4_gap_distribution_ignores_bars_outside_period(tmp_path: Path) -> None
     full = gaps(tmp_path / "full", df, end)
     period_only = gaps(tmp_path / "period", df.iloc[:100], end)
     assert full == period_only
+
+
+# --- 区間の点検と多重比較 (事前登録 2026-12-13 追加) ------------------------------------
+
+
+def _overlapping(n_days: int = 400, h: int = 10, seed: int = 0) -> np.ndarray:
+    """隣り合う日で h-1 日ぶんが重なる t+h リターン (独立な日次リターンの h 日和)。"""
+    daily = np.random.default_rng(seed).normal(0, 0.01, n_days + h)
+    return np.convolve(daily, np.ones(h), mode="valid")[:n_days]
+
+
+def test_block_interval_widens_when_returns_overlap() -> None:
+    """t+10 の窓が重なると、日を 1 日ずつ引く区間は狭すぎ、移動ブロックの区間は広がる。"""
+    values = _overlapping()
+    days = np.arange(len(values))
+    ci = backtest.interval(values, days)
+    mb = backtest.interval(values, days, block=10)
+    assert (mb["hi"] - mb["lo"]) > 2 * (ci["hi"] - ci["lo"])
+    assert mb["mean"] == ci["mean"]
+
+
+def test_block_interval_of_constant_is_the_constant() -> None:
+    """値がすべて同じなら、移動ブロックの区間もその値 1 点になり、p 値は 0 になる。"""
+    ci = backtest.interval([0.01] * 30, list(range(30)), block=10)
+    assert (ci["mean"], ci["lo"], ci["hi"], ci["p"]) == pytest.approx((0.01, 0.01, 0.01, 0.0))
+
+
+def test_block_interval_needs_two_blocks_of_business_days() -> None:
+    """期間がブロック長の 2 倍に満たなければ、区間がつぶれるので出さない。"""
+    short = backtest.interval([0.01] * 19, list(range(19)), block=10)
+    assert short["mean"] == pytest.approx(0.01)
+    assert (short["lo"], short["hi"], short["p"]) == (None, None, None)
+    assert backtest.interval([0.01] * 20, list(range(20)), block=10)["lo"] == pytest.approx(0.01)
+
+
+def test_block_never_joins_last_day_to_first() -> None:
+    """ブロックは期間に収まる連続した日だけで作り、最後の日と最初の日を 1 本につながない。
+
+    20 日のうち最初と最後の日だけが 1 で、ほかは 0。10 日のブロックにはどちらか 1 日しか入らないので、
+    2 本で引いた標本の平均は 2/20 を超えない。最後と最初をつなぐと 1 本に 2 日入り、4/20 まで出る。
+    """
+    values = [1.0] + [0.0] * 18 + [1.0]
+    ci = backtest.interval(values, list(range(20)), block=10)
+    assert ci["hi"] <= 2 / 20 + 1e-12
+
+
+def test_block_counts_business_days_not_event_days() -> None:
+    """ブロックは値のある日ではなく営業日で数え、値の無い日もブロックの長さに含める。
+
+    20 営業日のうち値は最初と最後の日だけ。値のある日で数えると 2 日しかないので区間を出せない。
+    営業日で数えれば 2 ブロック分の期間があるので区間が出る。
+    """
+    days = pd.bdate_range("2026-03-02", periods=20)
+    two = backtest.two_intervals([0.01, 0.03], [days[0], days[-1]], 10)
+    assert two["lo_block"] is not None
+    assert backtest.business_positions([days[0], days[-1]]).tolist() == [0, 19]
+
+
+def test_us_saturday_run_date_shares_position_with_next_monday() -> None:
+    """米国株の金曜の足は土曜の実行日になり、翌週月曜の日本株と同じ位置に並ぶ。"""
+    dates = pd.to_datetime(["2026-03-06", "2026-03-07", "2026-03-09"])  # 金・土・月
+    assert backtest.business_positions(dates).tolist() == [0, 1, 1]
+
+
+def test_interval_verdict_withholds_when_block_interval_is_missing() -> None:
+    ci = _ci(0.01, 0.02, None, None)
+    assert backtest.interval_verdict(ci, 30) == "判断保留 (期間が移動ブロックに足りない)"
+    assert backtest.interval_verdict(ci, 30, usable=["date"]) == "予測力あり"
+
+
+def test_bootstrap_ci_is_unchanged_by_the_block_option() -> None:
+    """従来の区間は移動ブロックを足す前と同じ乱数の引き方のまま (既存の結果を再現できる)。"""
+    values = _overlapping(seed=1)
+    days = np.arange(len(values))
+    df = backtest._clustered(values, days)
+    means = backtest._boot_means(df, np.random.default_rng(backtest.SEED), backtest.N_BOOT)
+    old = np.percentile(means, [2.5, 97.5])
+    _, lo, hi, _, _ = backtest.bootstrap_ci(values, days)
+    assert (lo, hi) == pytest.approx(tuple(old))
+
+
+def test_p_value_is_two_sided_share_beyond_zero() -> None:
+    """0 以下と 0 以上の割合の小さいほうの 2 倍を、1 を上限にして返す。"""
+    assert backtest.p_value(np.array([0.1, 0.2, 0.3, 0.4])) == 0.0
+    assert backtest.p_value(np.array([-0.1, 0.1, 0.2, 0.3])) == pytest.approx(0.5)
+    assert backtest.p_value(np.array([-0.1, 0.1])) == 1.0
+
+
+def _ci(lo: float, hi: float, lo_block: float | None, hi_block: float | None) -> dict:
+    """``interval_verdict()`` が読む、従来と移動ブロックの区間の上下限だけを持つ dict。"""
+    return {"lo": lo, "hi": hi, "lo_block": lo_block, "hi_block": hi_block}
+
+
+def test_interval_verdict_requires_every_usable_interval() -> None:
+    """合格には使える区間すべてで基準を満たすことを要し、一部だけなら「区間の取り方しだい」。"""
+    verdict = backtest.interval_verdict
+    assert verdict(_ci(0.01, 0.02, 0.005, 0.03), 30) == "予測力あり"
+    assert verdict(_ci(0.01, 0.02, -0.01, 0.03), 30) == "区間の取り方しだい"
+    assert verdict(_ci(-0.02, -0.01, -0.03, 0.01), 30) == "区間の取り方しだい"
+    assert verdict(_ci(-0.02, -0.01, -0.03, -0.005), 30) == "逆の予測力"
+    assert verdict(_ci(-0.01, 0.02, -0.02, 0.03), 30) == "予測力を確認できない"
+    assert verdict(_ci(0.01, 0.02, 0.005, 0.03), 29) == "判断保留 (件数不足)"
+
+
+def test_interval_verdict_ignores_intervals_that_failed_calibration() -> None:
+    """較正で外れた取り方は判定に使わず、両方とも外れたら判断保留にする。"""
+    verdict = backtest.interval_verdict
+    ci = _ci(0.01, 0.02, -0.01, 0.03)
+    assert verdict(ci, 30, usable=["block"]) == "予測力を確認できない"
+    assert verdict(ci, 30, usable=["date"]) == "予測力あり"
+    assert verdict(ci, 30, usable=[]) == "判断保留 (区間の較正で不合格)"
+
+
+def test_interval_verdict_reads_a_generator_of_usable_intervals_whole() -> None:
+    """使える取り方をジェネレータで渡しても、2 つ目の取り方を落とさない。"""
+    ci = _ci(0.01, 0.02, -0.01, 0.03)
+    usable = (m for m in ["date", "block"])
+    assert backtest.interval_verdict(ci, 30, usable=usable) == "区間の取り方しだい"
+
+
+def test_holm_matches_hand_calculation() -> None:
+    """小さい順に 5, 4, 3, 2, 1 倍し、それまでの最大値で単調にする。"""
+    adjusted = backtest.holm([0.01, 0.04, 0.03, 0.5, 1.0])
+    assert adjusted == pytest.approx([0.05, 0.12, 0.12, 1.0, 1.0])
+
+
+def _forward_result(h1_p: float, h1_p_block: float) -> dict:
+    """H1 だけが合格の結論で、H2 と H3 は判断保留のフォワードの途中結果。"""
+    withheld = {"verdict": "判断保留 (件数不足)"}
+    return {
+        "h1": {
+            "all": {
+                "verdict": "予測力あり",
+                "vs_control_10": {"p": h1_p, "p_block": h1_p_block},
+            }
+        },
+        "h2": {"verdict": "判断保留 (件数不足)", "buy_minus_skip_10": {"p": 0.001}},
+        "h3": {"calls": {label: withheld for label in backtest.H3_TESTED}},
+    }
+
+
+def test_forward_tests_count_withheld_tests_with_p_of_one() -> None:
+    """判断保留の 4 検定も補正の数に含め、H1 は使える区間の p 値のうち大きいほうを使う。"""
+    out = backtest.forward_tests(_forward_result(0.001, 0.008))
+    assert len(out["tests"]) == 5
+    h1 = out["tests"][0]
+    assert h1["p"] == pytest.approx(0.008)
+    assert h1["p_holm"] == pytest.approx(0.04)
+    assert h1["passed"]
+    assert all(r["p"] == 1.0 and not r["passed"] for r in out["tests"][1:])
+
+
+def test_forward_tests_fail_when_holm_adjusted_p_is_too_large() -> None:
+    """補正前の区間で合格でも、補正後の p 値が 0.05 以上なら合格にしない。"""
+    out = backtest.forward_tests(_forward_result(0.001, 0.02))
+    assert out["tests"][0]["p_holm"] == pytest.approx(0.1)
+    assert not out["tests"][0]["passed"]
+    only_date = backtest.forward_tests(_forward_result(0.001, 0.02), usable=["date"])
+    assert only_date["tests"][0]["passed"]
+
+
+def _calibration_panel() -> pd.DataFrame:
+    """銘柄ごとに超過リターンが一定 (A=0, B=1, C=2) で、通過は A だけの 1 市場のパネル。"""
+    days = pd.bdate_range("2016-01-04", periods=4)
+    rows = []
+    for k, sym in enumerate("ABC"):
+        for d in days:
+            rows.append(
+                {
+                    "date": d,
+                    "run_date": d,
+                    "market": "jp",
+                    "symbol": sym,
+                    "layer": "watch",
+                    "valid": not (sym == "C" and d == days[0]),
+                    "turnover": 0.0,
+                    "move_atr": 9.0 if sym == "A" else 0.0,
+                    "break_atr": 0.0,
+                    "r10": float(k),
+                    "c10": 0.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_fake_events_swap_symbols_and_drop_unevaluable_targets() -> None:
+    """偽の通過は A の通過日のまま銘柄だけを置き換え、置き換え先が評価できない日は落とす。"""
+    panel = _calibration_panel()
+    tables = backtest.calibration_tables(panel, pd.Series(True, index=panel.index))
+    rng = np.random.default_rng(0)
+    seen = set()
+    for _ in range(30):
+        values, dates = backtest.fake_events(tables, rng)
+        assert len(set(values)) == 1  # 同じ置換の中では A はずっと同じ銘柄になる
+        target = values[0]
+        seen.add(target)
+        assert len(values) == (3 if target == 2.0 else 4)  # C は初日に評価できない
+        assert len(dates) == len(values)
+    assert seen == {0.0, 1.0, 2.0}
+
+
+def test_calibrate_reports_false_positive_rates_and_usable_intervals() -> None:
+    """予測力のない雑音のパネルで、取り方ごとの偽陽性率と、使える取り方を出す。"""
+    rng = np.random.default_rng(3)
+    days = pd.bdate_range("2016-01-04", periods=60)
+    symbols = [f"S{i}" for i in range(8)]
+    panel = pd.DataFrame(
+        [
+            {
+                "date": d,
+                "run_date": d,
+                "market": "us",
+                "symbol": s,
+                "layer": "watch",
+                "valid": True,
+                "turnover": 0.0,
+                "move_atr": float(rng.uniform(0, 2)),
+                "break_atr": 0.0,
+                "r10": float(rng.normal(0, 0.02)),
+                "c10": 0.0,
+            }
+            for d in days
+            for s in symbols
+        ]
+    )
+    mask = pd.Series(True, index=panel.index)
+    out = backtest.calibrate(panel, mask, runs=20, n_boot=200)
+    assert set(out["false_positive_rate"]) == set(backtest.INTERVALS)
+    assert all(0 <= r <= 1 for r in out["false_positive_rate"].values())
+    assert out["usable"] == [
+        m for m, r in out["false_positive_rate"].items() if r <= backtest.MAX_FALSE_POSITIVE
+    ]
+    assert backtest.calibrate(panel, mask, runs=20, n_boot=200) == out  # 種を固定すれば再現する
+
+
+def test_index_regime_uses_only_bars_up_to_each_day(tmp_path: Path) -> None:
+    """地合いはその日までの足だけで決まり、EMA200 の定まらない最初の 199 日は値を持たない。"""
+    df = _bars(400, seed=7, start="2020-01-01")
+    _write(tmp_path / "full", "SPY", df)
+    _write(tmp_path / "cut", "SPY", df.iloc[:300])
+    full = backtest.index_regime(tmp_path / "full")["us"]
+    cut = backtest.index_regime(tmp_path / "cut")["us"]
+    assert full.iloc[:199].isna().all()
+    assert full.iloc[199:].isin(["above", "below"]).all()
+    pd.testing.assert_series_equal(full.iloc[:300], cut)
+
+
+def test_h1_breaks_down_primary_horizon_by_year_and_regime() -> None:
+    """全体の通過イベントを、起点日の年ごとと地合いごとに分ける (地合い不明は外す)。"""
+    days = pd.bdate_range("2019-12-02", "2020-01-31")
+    n = len(days)
+    regime = ["above"] * (n // 2) + ["below"] * (n - n // 2 - 1) + [None]
+    panel = pd.DataFrame(
+        {
+            "date": days,
+            "run_date": days,
+            "market": "jp",
+            "symbol": "A",
+            "layer": "watch",
+            "valid": True,
+            "turnover": 0.0,
+            "move_atr": 3.0,
+            "break_atr": 0.0,
+            "change_pct": 1.0,
+            "regime": regime,
+            **{f"{k}{h}": 0.0 for k in "rcb" for h in backtest.HORIZONS},
+        }
+    )
+    out = backtest.h1(panel, pd.Series(True, index=panel.index))["breakdown"]
+    years = {y: v["events"] for y, v in out["year"].items()}
+    assert years == {"2019": int((days.year == 2019).sum()), "2020": int((days.year == 2020).sum())}
+    assert {k: v["events"] for k, v in out["regime"].items()} == {
+        "above": n // 2,
+        "below": n - n // 2 - 1,
+    }
+    assert {"lo_block", "hi_block", "episodes"} <= set(out["year"]["2019"])
+
+
+def test_label_breakdown_groups_verdicts_by_regime() -> None:
+    """判断ラベルごとの行数・平均・下落の割合を、地合いごとと年ごとに並べる。"""
+    rows = _label_rows("買い", 3, 0.02) + _label_rows("見送り", 2, -0.01)
+    df = pd.DataFrame(rows).assign(regime=["above", "above", "below", "below", "below"])
+    out = backtest.label_breakdown(df)
+    assert out["regime"]["above"]["買い"] == {"rows": 2, "mean_excess": 0.02, "down_share": 0.0}
+    assert out["regime"]["below"]["見送り"]["down_share"] == 1.0
+    assert out["year"]["2026"]["買い"]["rows"] == 3
